@@ -421,20 +421,30 @@ def list_pin_sessions(out_dir: Path, exclude_stem: str | None = None) -> list[di
         stem = p.name[: -len("_session.json")]
         if exclude_stem is not None and stem == exclude_stem:
             continue
-        sess = load_session(p)
-        if sess is None or not sess.pins:
-            continue
-        n_ret = sum(1 for pin in sess.pins if pin.get("retired"))
-        results.append({
-            "stem":    sess.output_stem or stem,
-            "path":    p,
-            "mtime":   p.stat().st_mtime,
-            "pins":    sess.pins,
-            "active":  len(sess.pins) - n_ret,
-            "retired": n_ret,
-        })
+        item = pin_session_item(p)
+        if item is not None:
+            results.append(item)
     results.sort(key=lambda r: r["mtime"], reverse=True)
     return results
+
+
+def pin_session_item(path: Path) -> dict | None:
+    """Describe one session file's pins for import (see list_pin_sessions).
+    Returns None if the file can't be loaded or has no pins."""
+    path = Path(path)
+    sess = load_session(path)
+    if sess is None or not sess.pins:
+        return None
+    stem  = path.name[: -len("_session.json")] if path.name.endswith("_session.json") else path.stem
+    n_ret = sum(1 for pin in sess.pins if pin.get("retired"))
+    return {
+        "stem":    sess.output_stem or stem,
+        "path":    path,
+        "mtime":   path.stat().st_mtime,
+        "pins":    sess.pins,
+        "active":  len(sess.pins) - n_ret,
+        "retired": n_ret,
+    }
 
 
 def thresholds_from_session(

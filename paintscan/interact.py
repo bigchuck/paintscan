@@ -232,7 +232,9 @@ _PIN_PICK_ROWS  = 9
 _PIN_PICK_W     = 270
 _PIN_PICK_H     = 44
 
+_PIN_Y_BROWSE   = 636          # import picker: BROWSE... button
 _PIN_HILITE     = (0, 220, 255)   # on-screen selection box (BGR)
+_pin_last_browse_dir: Optional[Path] = None   # remembered across pin windows
 _KEY_DELETE     = (0x2E0000, 0xFFFF)   # waitKeyEx codes: Windows / GTK
 _KEY_BACKSPACE  = 8
 
@@ -2500,6 +2502,7 @@ class _PinState:
     picker_items:     list = field(default_factory=list)
     picker_page:      int  = 0
     picker_pending:   Optional[dict] = None   # chosen session awaiting replace-confirm
+    picker_msg:       str  = ""
     done:             bool = False
     dirty:            bool = True
     ctrl_panel:       Optional[np.ndarray] = None
@@ -2562,8 +2565,10 @@ def _draw_pin_picker_panel(ps: _PinState) -> np.ndarray:
 
     items = ps.picker_items
     if not items:
-        cv2.putText(panel, "no other sessions with pins", (cx - 100, 80),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (130, 130, 130), 1, cv2.LINE_AA)
+        for i, ln in enumerate(("no other sessions with pins", "in this folder -- use BROWSE")):
+            (lw, _), _ = cv2.getTextSize(ln, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
+            cv2.putText(panel, ln, (cx - lw // 2, 80 + i * 22),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.42, (130, 130, 130), 1, cv2.LINE_AA)
     start = ps.picker_page * _PIN_PICK_ROWS
     for i, it in enumerate(items[start:start + _PIN_PICK_ROWS]):
         cy = _PIN_PICK_Y0 + i * _PIN_PICK_STEP
@@ -2588,6 +2593,12 @@ def _draw_pin_picker_panel(ps: _PinState) -> np.ndarray:
                     cv2.FONT_HERSHEY_SIMPLEX, 0.40, (160, 160, 160), 1, cv2.LINE_AA)
         _draw_button(panel, "<", cx - 70, 600, (55, 55, 75), 60, 26)
         _draw_button(panel, ">", cx + 70, 600, (55, 55, 75), 60, 26)
+    if ps.picker_msg:
+        msg = _fit_text(ps.picker_msg, 270, 0.38)
+        (mw, _), _ = cv2.getTextSize(msg, cv2.FONT_HERSHEY_SIMPLEX, 0.38, 1)
+        cv2.putText(panel, msg, (cx - mw // 2, _PIN_Y_BROWSE - 24),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, (80, 80, 220), 1, cv2.LINE_AA)
+    _draw_button(panel, "BROWSE...", cx, _PIN_Y_BROWSE, (90, 70, 40), _PIN_BTN_W, _PIN_BTN_H)
     _draw_button(panel, "CANCEL", cx, _PIN_Y_DONE, (70, 70, 70), _PIN_BTN_W, _PIN_BTN_H)
     return panel
 
@@ -2765,7 +2776,39 @@ def _pin_apply_import(ps: _PinState, item: dict) -> None:
           f"{item['active']} active, {item['retired']} retired")
 
 
+def _pin_browse_session(start_dir: Optional[Path]) -> Optional[Path]:
+    """Native file dialog for picking a *_session.json anywhere on disk."""
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except Exception:
+        print("[WARN] tkinter unavailable -- cannot browse for sessions")
+        return None
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)   # keep the dialog above the OpenCV window
+    try:
+        chosen = filedialog.askopenfilename(
+            parent     = root,
+            title      = "Import pins from session",
+            initialdir = str(start_dir) if start_dir else None,
+            filetypes  = [("paintscan session", "*_session.json"), ("JSON", "*.json")],
+        )
+    finally:
+        root.destroy()
+    return Path(chosen) if chosen else None
+
+
+def _pin_choose(ps: _PinState, item: dict) -> None:
+    """Import *item* now, or ask first if this image already has pins."""
+    if ps.pins:
+        ps.picker_pending = item
+    else:
+        _pin_apply_import(ps, item)
+
+
 def _pin_picker_click(ps: _PinState, x: int, y: int) -> None:
+    global _pin_last_browse_dir
     cx = _PIN_CTRL_W // 2
     if ps.picker_pending is not None:
         if _hit_button(x, y, cx, 200, _PIN_BTN_W, _PIN_BTN_H):
@@ -2779,6 +2822,22 @@ def _pin_picker_click(ps: _PinState, x: int, y: int) -> None:
     if _hit_button(x, y, cx, _PIN_Y_DONE, _PIN_BTN_W, _PIN_BTN_H):
         ps.picker_open = False
         return
+    if _hit_button(x, y, cx, _PIN_Y_BROWSE, _PIN_BTN_W, _PIN_BTN_H):
+        from utils import pin_session_item
+        start = _pin_last_browse_dir
+        if start is None and ps.out_dir is not None:
+            start = Path(ps.out_dir).resolve().parent   # phases usually live in sibling folders
+        path = _pin_browse_session(start)
+        if path is None:
+            return
+        _pin_last_browse_dir = path.parent
+        item = pin_session_item(path)
+        if item is None:
+            ps.picker_msg = f"no pins in {path.name}"
+            return
+        ps.picker_msg = ""
+        _pin_choose(ps, item)
+        return
     if n_pages > 1:
         if _hit_button(x, y, cx - 70, 600, 60, 26):
             ps.picker_page = max(0, ps.picker_page - 1)
@@ -2789,10 +2848,7 @@ def _pin_picker_click(ps: _PinState, x: int, y: int) -> None:
     start = ps.picker_page * _PIN_PICK_ROWS
     for i, it in enumerate(items[start:start + _PIN_PICK_ROWS]):
         if _hit_button(x, y, cx, _PIN_PICK_Y0 + i * _PIN_PICK_STEP, _PIN_PICK_W, _PIN_PICK_H):
-            if ps.pins:
-                ps.picker_pending = it      # ask before replacing
-            else:
-                _pin_apply_import(ps, it)
+            _pin_choose(ps, it)
             return
 
 
@@ -2883,6 +2939,7 @@ def _run_pin_labels(
             ps.picker_items   = list_pin_sessions(out_dir, exclude_stem=stem)
             ps.picker_page    = 0
             ps.picker_pending = None
+            ps.picker_msg     = ""
             ps.picker_open    = True
             ps.dragging       = False
         elif _hit_button(x, y, cx, _PIN_Y_SAVE_E, _PIN_BTN_W, _PIN_BTN_H):
