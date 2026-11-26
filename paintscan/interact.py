@@ -200,11 +200,41 @@ _TOTAL_H = 772   # was 858; lowest Lab element is now the MERGE row (~767)
 
 _PIN_WINDOW          = "paintscan - pin labels  (Esc=done)"
 _PIN_CTRL_W          = 300
-_PIN_CTRL_H          = 560
+_PIN_CTRL_H          = 720
 _PIN_FONT_STEPS      = [0.4, 0.5, 0.6, 0.8, 1.0, 1.2, 1.5]
 _PIN_FONT_DEFAULT_IDX = 2    # 0.6
 _PIN_BTN_W           = 180
 _PIN_BTN_H           = 30
+
+# Pin control panel row centres (y)
+_PIN_Y_ASSIGN   = 95
+_PIN_Y_POP      = 150
+_PIN_Y_CLEAR    = 198
+_PIN_Y_TEXT     = 262
+_PIN_Y_FONT     = 338
+_PIN_Y_RET_LBL  = 392
+_PIN_Y_RET_ROW0 = 414          # first row of retired-letter buttons
+_PIN_RET_BTN_W  = 34
+_PIN_RET_BTN_H  = 22
+_PIN_RET_STEP_X = 38
+_PIN_RET_STEP_Y = 28
+_PIN_RET_PER_ROW = 7
+_PIN_RET_ROWS   = 2
+_PIN_Y_IMPORT   = 504
+_PIN_Y_SAVE_E   = 568
+_PIN_Y_SAVE_C   = 612
+_PIN_Y_DONE     = 680
+
+# Import picker layout
+_PIN_PICK_Y0    = 80           # centre of first session row
+_PIN_PICK_STEP  = 52
+_PIN_PICK_ROWS  = 9
+_PIN_PICK_W     = 270
+_PIN_PICK_H     = 44
+
+_PIN_HILITE     = (0, 220, 255)   # on-screen selection box (BGR)
+_KEY_DELETE     = (0x2E0000, 0xFFFF)   # waitKeyEx codes: Windows / GTK
+_KEY_BACKSPACE  = 8
 
 # --- Filmstrip: two rows (Takes top, Color versions bottom) -----------------
 _FILM_ROW_H   = 108   # height of each row
@@ -2395,31 +2425,57 @@ def _pin_id_from_index(n: int) -> str:
     return letter if cycle == 0 else f"{letter}{cycle}"
 
 
+def _pin_index_from_id(pin_id: str) -> int:
+    """Inverse of _pin_id_from_index.  Returns -1 for an unparseable ID."""
+    if not pin_id or not ("A" <= pin_id[0] <= "Z"):
+        return -1
+    rest = pin_id[1:]
+    if rest and not rest.isdigit():
+        return -1
+    cycle = int(rest) if rest else 0
+    return cycle * 26 + (ord(pin_id[0]) - ord("A"))
+
+
+def _pin_next_id(pins: list) -> str:
+    """Next unused letter: one past the highest ever assigned, retired pins included,
+    so a retired letter is never handed to a different shape."""
+    highest = max((_pin_index_from_id(str(p.get("id", ""))) for p in pins), default=-1)
+    return _pin_id_from_index(highest + 1)
+
+
+def _pin_text_box(p: dict, disp_w: int, disp_h: int) -> tuple[int, int, int, int, int, int]:
+    """Return (px, py, tx, ty, tw, th): anchor point, text origin and text size."""
+    px  = max(0, min(int(round(p["x_norm"] * disp_w)), disp_w - 1))
+    py  = max(0, min(int(round(p["y_norm"] * disp_h)), disp_h - 1))
+    (tw, th), _ = cv2.getTextSize(str(p["id"]), cv2.FONT_HERSHEY_SIMPLEX,
+                                  float(p["font_scale"]), 1)
+    return px, py, px - tw // 2, py + th // 2, tw, th
+
+
 def _draw_pin_overlay(
     base_bgr: np.ndarray,
     pins: list,
     disp_w: int,
     disp_h: int,
     color_override: str | None = None,
+    selected_id: str | None = None,
 ) -> np.ndarray:
-    """Return a copy of base_bgr with all pins rendered.
+    """Return a copy of base_bgr with all active (non-retired) pins rendered.
     Each pin label is centered on its stored normalized coordinate.
-    color_override forces all pins to "black" or "white" regardless of stored color."""
+    color_override forces all pins to "black" or "white" regardless of stored color.
+    selected_id draws an on-screen selection box; never pass it for saved output."""
     out = base_bgr.copy()
     for p in pins:
-        px  = int(round(p["x_norm"] * disp_w))
-        py  = int(round(p["y_norm"] * disp_h))
-        px  = max(0, min(px, disp_w - 1))
-        py  = max(0, min(py, disp_h - 1))
+        if p.get("retired"):
+            continue
         c   = color_override if color_override is not None else p["color"]
         bgr = (0, 0, 0) if c == "black" else (255, 255, 255)
-        fs  = float(p["font_scale"])
-        lbl = p["id"]
-        (tw, th), _ = cv2.getTextSize(lbl, cv2.FONT_HERSHEY_SIMPLEX, fs, 1)
-        tx  = px - tw // 2
-        ty  = py + th // 2
-        cv2.putText(out, lbl, (tx, ty),
-                    cv2.FONT_HERSHEY_SIMPLEX, fs, bgr, 1, cv2.LINE_AA)
+        _px, _py, tx, ty, tw, th = _pin_text_box(p, disp_w, disp_h)
+        cv2.putText(out, str(p["id"]), (tx, ty),
+                    cv2.FONT_HERSHEY_SIMPLEX, float(p["font_scale"]), bgr, 1, cv2.LINE_AA)
+        if selected_id is not None and p["id"] == selected_id:
+            cv2.rectangle(out, (tx - 4, ty - th - 4), (tx + tw + 4, ty + 6),
+                          _PIN_HILITE, 2)
     return out
 
 
@@ -2428,10 +2484,22 @@ class _PinState:
     warped_display:   np.ndarray
     display_inv_gray: np.ndarray
     pins:             list
+    out_dir:          Optional[Path] = None
+    stem:             str  = ""
     assign_mode:      bool = False
-    text_color:       str  = "black"
+    text_color:       str  = "black"      # style for NEW pins
     font_step_idx:    int  = _PIN_FONT_DEFAULT_IDX
     confirm_clear:    bool = False
+    selected_id:      Optional[str] = None
+    dragging:         bool = False
+    drag_origin_x:    int  = 0            # window-x of the image panel the drag started on
+    drag_offset:      tuple = (0.0, 0.0)  # pin anchor minus cursor, normalized
+    sitting_ids:      list = field(default_factory=list)   # placed since window opened (in order)
+    # Import picker
+    picker_open:      bool = False
+    picker_items:     list = field(default_factory=list)
+    picker_page:      int  = 0
+    picker_pending:   Optional[dict] = None   # chosen session awaiting replace-confirm
     done:             bool = False
     dirty:            bool = True
     ctrl_panel:       Optional[np.ndarray] = None
@@ -2439,61 +2507,182 @@ class _PinState:
     right_panel:      Optional[np.ndarray] = None
 
 
+def _pin_by_id(ps: _PinState, pin_id: Optional[str]) -> Optional[dict]:
+    if pin_id is None:
+        return None
+    return next((p for p in ps.pins if p["id"] == pin_id), None)
+
+
+def _pin_font_idx(scale: float) -> int:
+    """Index of the font step nearest *scale*."""
+    return min(range(len(_PIN_FONT_STEPS)), key=lambda i: abs(_PIN_FONT_STEPS[i] - scale))
+
+
+def _pin_retired(ps: _PinState) -> list:
+    rets = [p for p in ps.pins if p.get("retired")]
+    rets.sort(key=lambda p: _pin_index_from_id(str(p["id"])))
+    return rets
+
+
+def _pin_retired_slot(i: int) -> tuple[int, int]:
+    """Centre of the i-th retired-letter button."""
+    row, col = divmod(i, _PIN_RET_PER_ROW)
+    x0 = (_PIN_CTRL_W - (_PIN_RET_PER_ROW - 1) * _PIN_RET_STEP_X) // 2
+    return x0 + col * _PIN_RET_STEP_X, _PIN_Y_RET_ROW0 + row * _PIN_RET_STEP_Y
+
+
+def _fit_text(text: str, max_w: int, scale: float) -> str:
+    """Truncate *text* with '..' so it renders within *max_w* pixels."""
+    if cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 1)[0][0] <= max_w:
+        return text
+    while text and cv2.getTextSize(text + "..", cv2.FONT_HERSHEY_SIMPLEX, scale, 1)[0][0] > max_w:
+        text = text[:-1]
+    return text + ".."
+
+
+def _draw_pin_picker_panel(ps: _PinState) -> np.ndarray:
+    """Import picker: list of other sessions that have pins."""
+    import datetime as _dt
+    panel = np.full((_PIN_CTRL_H, _PIN_CTRL_W, 3), 28, dtype=np.uint8)
+    cx    = _PIN_CTRL_W // 2
+    cv2.putText(panel, "IMPORT PINS FROM", (cx - 78, 24),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1, cv2.LINE_AA)
+
+    if ps.picker_pending is not None:
+        n = len(ps.pins)
+        lines = [f"Replace {n} pin(s) here", "with pins from:",
+                 _fit_text(ps.picker_pending["stem"], 260, 0.45)]
+        for i, ln in enumerate(lines):
+            (lw, _), _ = cv2.getTextSize(ln, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+            cv2.putText(panel, ln, (cx - lw // 2, 90 + i * 26),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
+        _draw_button(panel, "CONFIRM REPLACE", cx, 200, (0, 30, 180), _PIN_BTN_W, _PIN_BTN_H)
+        _draw_button(panel, "CANCEL", cx, 250, (70, 70, 70), _PIN_BTN_W, _PIN_BTN_H)
+        return panel
+
+    items = ps.picker_items
+    if not items:
+        cv2.putText(panel, "no other sessions with pins", (cx - 100, 80),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (130, 130, 130), 1, cv2.LINE_AA)
+    start = ps.picker_page * _PIN_PICK_ROWS
+    for i, it in enumerate(items[start:start + _PIN_PICK_ROWS]):
+        cy = _PIN_PICK_Y0 + i * _PIN_PICK_STEP
+        x0, x1 = cx - _PIN_PICK_W // 2, cx + _PIN_PICK_W // 2
+        y0, y1 = cy - _PIN_PICK_H // 2, cy + _PIN_PICK_H // 2
+        cv2.rectangle(panel, (x0, y0), (x1, y1), (55, 55, 55), -1)
+        cv2.rectangle(panel, (x0, y0), (x1, y1), (150, 150, 150), 1)
+        cv2.putText(panel, _fit_text(it["stem"], _PIN_PICK_W - 12, 0.45), (x0 + 6, cy - 4),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
+        date = _dt.datetime.fromtimestamp(it["mtime"]).strftime("%Y-%m-%d")
+        sub  = f"{date}   {it['active']} pins"
+        if it["retired"]:
+            sub += f" (+{it['retired']} retired)"
+        cv2.putText(panel, sub, (x0 + 6, cy + 15),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.36, (160, 200, 160), 1, cv2.LINE_AA)
+
+    n_pages = max(1, -(-len(items) // _PIN_PICK_ROWS))
+    if n_pages > 1:
+        pg = f"page {ps.picker_page + 1}/{n_pages}"
+        (pw, _), _ = cv2.getTextSize(pg, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
+        cv2.putText(panel, pg, (cx - pw // 2, 572),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.40, (160, 160, 160), 1, cv2.LINE_AA)
+        _draw_button(panel, "<", cx - 70, 600, (55, 55, 75), 60, 26)
+        _draw_button(panel, ">", cx + 70, 600, (55, 55, 75), 60, 26)
+    _draw_button(panel, "CANCEL", cx, _PIN_Y_DONE, (70, 70, 70), _PIN_BTN_W, _PIN_BTN_H)
+    return panel
+
+
 def _draw_pin_ctrl_panel(ps: _PinState) -> np.ndarray:
     """Build the pin labeling control panel."""
+    if ps.picker_open:
+        return _draw_pin_picker_panel(ps)
+
     panel = np.full((_PIN_CTRL_H, _PIN_CTRL_W, 3), 28, dtype=np.uint8)
     cx    = _PIN_CTRL_W // 2
 
     cv2.putText(panel, "PIN LABELS", (cx - 52, 24),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, (200, 200, 200), 1, cv2.LINE_AA)
 
-    n       = len(ps.pins)
-    next_id = _pin_id_from_index(n)
-    status  = f"pins: {n}   next: {next_id}"
+    retired = _pin_retired(ps)
+    n_act   = len(ps.pins) - len(retired)
+    status  = f"pins: {n_act}   next: {_pin_next_id(ps.pins)}"
     (sw, _), _ = cv2.getTextSize(status, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
-    col = (80, 200, 80) if n > 0 else (80, 80, 80)
+    col = (80, 200, 80) if n_act > 0 else (80, 80, 80)
     cv2.putText(panel, status, (cx - sw // 2, 52),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.44, col, 1, cv2.LINE_AA)
 
+    sel = _pin_by_id(ps, ps.selected_id)
+    if sel is not None:
+        hint = f"selected: {sel['id']}   Del = remove"
+        (hw, _), _ = cv2.getTextSize(hint, cv2.FONT_HERSHEY_SIMPLEX, 0.38, 1)
+        cv2.putText(panel, hint, (cx - hw // 2, 70),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, _PIN_HILITE, 1, cv2.LINE_AA)
+
     assign_col = (30, 160, 30) if ps.assign_mode else (55, 55, 55)
     assign_lbl = "ASSIGN: ON " if ps.assign_mode else "ASSIGN: OFF"
-    _draw_button(panel, assign_lbl, cx, 95, assign_col, _PIN_BTN_W, _PIN_BTN_H)
+    _draw_button(panel, assign_lbl, cx, _PIN_Y_ASSIGN, assign_col, _PIN_BTN_W, _PIN_BTN_H)
     if ps.assign_mode:
         cv2.putText(panel, "click image to place pin", (cx - 82, 122),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.36, (60, 160, 60), 1, cv2.LINE_AA)
 
-    pop_col = (80, 60, 120) if n > 0 else (38, 38, 38)
-    _draw_button(panel, "POP", cx, 150, pop_col, _PIN_BTN_W, _PIN_BTN_H)
+    pop_col = (80, 60, 120) if ps.sitting_ids else (38, 38, 38)
+    _draw_button(panel, "POP", cx, _PIN_Y_POP, pop_col, _PIN_BTN_W, _PIN_BTN_H)
 
     if ps.confirm_clear:
-        _draw_button(panel, "CONFIRM CLEAR", cx, 198, (0, 30, 180), _PIN_BTN_W, _PIN_BTN_H)
+        _draw_button(panel, "CONFIRM CLEAR", cx, _PIN_Y_CLEAR, (0, 30, 180), _PIN_BTN_W, _PIN_BTN_H)
     else:
-        clr_col = (55, 40, 100) if n > 0 else (38, 38, 38)
-        _draw_button(panel, "CLEAR ALL", cx, 198, clr_col, _PIN_BTN_W, _PIN_BTN_H)
+        clr_col = (55, 40, 100) if ps.pins else (38, 38, 38)
+        _draw_button(panel, "CLEAR ALL", cx, _PIN_Y_CLEAR, clr_col, _PIN_BTN_W, _PIN_BTN_H)
 
     cv2.line(panel, (20, 230), (_PIN_CTRL_W - 20, 230), (60, 60, 60), 1)
 
-    bw_lbl = "TEXT: WHITE" if ps.text_color == "white" else "TEXT: BLACK"
-    bw_col = (140, 140, 140) if ps.text_color == "white" else (30, 30, 30)
-    _draw_button(panel, bw_lbl, cx, 262, bw_col, _PIN_BTN_W, _PIN_BTN_H)
+    # Style controls reflect the selected pin, or the new-pin defaults
+    cur_color = sel["color"] if sel is not None else ps.text_color
+    cur_idx   = _pin_font_idx(float(sel["font_scale"])) if sel is not None else ps.font_step_idx
+    bw_lbl = "TEXT: WHITE" if cur_color == "white" else "TEXT: BLACK"
+    bw_col = (140, 140, 140) if cur_color == "white" else (30, 30, 30)
+    _draw_button(panel, bw_lbl, cx, _PIN_Y_TEXT, bw_col, _PIN_BTN_W, _PIN_BTN_H)
 
-    cv2.putText(panel, "font size", (cx - 32, 310),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.40, (130, 130, 130), 1, cv2.LINE_AA)
-    _draw_button(panel, "-", cx - 70, 338, (55, 55, 75), 40, 26)
-    _draw_button(panel, "+", cx + 70, 338, (55, 55, 75), 40, 26)
-    scale_str = f"{_PIN_FONT_STEPS[ps.font_step_idx]:.1f}"
+    fs_lbl = f"font size  (pin {sel['id']})" if sel is not None else "font size  (new pins)"
+    (flw, _), _ = cv2.getTextSize(fs_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
+    cv2.putText(panel, fs_lbl, (cx - flw // 2, 310),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.40,
+                _PIN_HILITE if sel is not None else (130, 130, 130), 1, cv2.LINE_AA)
+    _draw_button(panel, "-", cx - 70, _PIN_Y_FONT, (55, 55, 75), 40, 26)
+    _draw_button(panel, "+", cx + 70, _PIN_Y_FONT, (55, 55, 75), 40, 26)
+    scale_str = f"{_PIN_FONT_STEPS[cur_idx]:.1f}"
     (fsw, _), _ = cv2.getTextSize(scale_str, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
-    cv2.putText(panel, scale_str, (cx - fsw // 2, 344),
+    cv2.putText(panel, scale_str, (cx - fsw // 2, _PIN_Y_FONT + 6),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.52, (200, 200, 80), 1, cv2.LINE_AA)
 
     cv2.line(panel, (20, 368), (_PIN_CTRL_W - 20, 368), (60, 60, 60), 1)
 
-    _draw_button(panel, "SAVE EDGE", cx, 400, (40, 80, 40), _PIN_BTN_W, _PIN_BTN_H)
-    _draw_button(panel, "SAVE COLOR", cx, 444, (40, 80, 40), _PIN_BTN_W, _PIN_BTN_H)
+    # Retired pins -- click a letter to restore
+    ret_lbl = "retired (click to restore)" if retired else "retired: none"
+    (rw, _), _ = cv2.getTextSize(ret_lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
+    cv2.putText(panel, ret_lbl, (cx - rw // 2, _PIN_Y_RET_LBL),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.40, (130, 130, 130), 1, cv2.LINE_AA)
+    max_slots = _PIN_RET_PER_ROW * _PIN_RET_ROWS
+    for i, p in enumerate(retired[:max_slots]):
+        bx, by = _pin_retired_slot(i)
+        _draw_button(panel, str(p["id"]), bx, by, (70, 55, 40), _PIN_RET_BTN_W, _PIN_RET_BTN_H)
+    if len(retired) > max_slots:
+        more = f"+{len(retired) - max_slots} more"
+        cv2.putText(panel, more, (cx - 30, _PIN_Y_RET_ROW0 + _PIN_RET_ROWS * _PIN_RET_STEP_Y),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.36, (130, 130, 130), 1, cv2.LINE_AA)
 
     cv2.line(panel, (20, 474), (_PIN_CTRL_W - 20, 474), (60, 60, 60), 1)
 
-    _draw_button(panel, "DONE", cx, 510, (70, 70, 70), _PIN_BTN_W, _PIN_BTN_H)
+    _draw_button(panel, "IMPORT...", cx, _PIN_Y_IMPORT, (90, 70, 40), _PIN_BTN_W, _PIN_BTN_H)
+
+    cv2.line(panel, (20, 536), (_PIN_CTRL_W - 20, 536), (60, 60, 60), 1)
+
+    _draw_button(panel, "SAVE EDGE", cx, _PIN_Y_SAVE_E, (40, 80, 40), _PIN_BTN_W, _PIN_BTN_H)
+    _draw_button(panel, "SAVE COLOR", cx, _PIN_Y_SAVE_C, (40, 80, 40), _PIN_BTN_W, _PIN_BTN_H)
+
+    cv2.line(panel, (20, 644), (_PIN_CTRL_W - 20, 644), (60, 60, 60), 1)
+
+    _draw_button(panel, "DONE", cx, _PIN_Y_DONE, (70, 70, 70), _PIN_BTN_W, _PIN_BTN_H)
 
     return panel
 
@@ -2502,12 +2691,17 @@ def _pin_render(ps: _PinState, disp_w: int, disp_h: int) -> None:
     """Rebuild all three display panels into ps.*_panel."""
     edge_bgr = np.full((disp_h, disp_w, 3), 255, dtype=np.uint8)
     edge_bgr[ps.display_inv_gray == 0] = 0
-    ps.center_panel = _add_border(_draw_pin_overlay(edge_bgr, ps.pins, disp_w, disp_h, color_override="black"), _BORDER)
-    ps.right_panel  = _add_border(_draw_pin_overlay(ps.warped_display, ps.pins, disp_w, disp_h), _BORDER)
-    img_h         = ps.center_panel.shape[0]
-    raw_ctrl      = _draw_pin_ctrl_panel(ps)
-    ps.ctrl_panel = _pad_to_height(raw_ctrl, img_h)
-    ps.dirty      = False
+    ps.center_panel = _add_border(_draw_pin_overlay(edge_bgr, ps.pins, disp_w, disp_h,
+                                                    color_override="black",
+                                                    selected_id=ps.selected_id), _BORDER)
+    ps.right_panel  = _add_border(_draw_pin_overlay(ps.warped_display, ps.pins, disp_w, disp_h,
+                                                    selected_id=ps.selected_id), _BORDER)
+    raw_ctrl = _draw_pin_ctrl_panel(ps)
+    h = max(ps.center_panel.shape[0], raw_ctrl.shape[0])
+    ps.ctrl_panel   = _pad_to_height(raw_ctrl, h)
+    ps.center_panel = _pad_to_height(ps.center_panel, h)
+    ps.right_panel  = _pad_to_height(ps.right_panel, h)
+    ps.dirty        = False
 
 
 def _pin_save_edge(ps: _PinState, out_dir: Path, stem: str, jpg_quality: int,
@@ -2528,6 +2722,80 @@ def _pin_save_color(ps: _PinState, out_dir: Path, stem: str, jpg_quality: int,
     print(f"[INFO] Pin color saved: {path.name}")
 
 
+def _pin_hit(ps: _PinState, img_x: int, img_y: int, disp_w: int, disp_h: int) -> Optional[dict]:
+    """Return the active pin whose label is under (or nearest within reach of) the cursor."""
+    best, best_d = None, None
+    for p in ps.pins:
+        if p.get("retired"):
+            continue
+        px, py, _tx, _ty, tw, th = _pin_text_box(p, disp_w, disp_h)
+        reach_x, reach_y = tw // 2 + 8, th // 2 + 8
+        dx, dy = img_x - px, img_y - py
+        if abs(dx) <= reach_x and abs(dy) <= reach_y:
+            d = dx * dx + dy * dy
+            if best_d is None or d < best_d:
+                best, best_d = p, d
+    return best
+
+
+def _pin_delete_selected(ps: _PinState) -> None:
+    """Delete key: a pin placed in this sitting is removed outright; a pin that
+    already existed (earlier sitting or imported) is retired and hidden."""
+    sel = _pin_by_id(ps, ps.selected_id)
+    if sel is None:
+        return
+    if sel["id"] in ps.sitting_ids:
+        ps.pins.remove(sel)
+        ps.sitting_ids.remove(sel["id"])
+    else:
+        sel["retired"] = True
+    ps.selected_id = None
+    ps.dragging    = False
+    ps.dirty       = True
+
+
+def _pin_apply_import(ps: _PinState, item: dict) -> None:
+    import copy
+    ps.pins          = copy.deepcopy(list(item["pins"]))
+    ps.sitting_ids   = []
+    ps.selected_id   = None
+    ps.picker_open   = False
+    ps.picker_pending = None
+    print(f"[INFO] Pins imported from {item['stem']}: "
+          f"{item['active']} active, {item['retired']} retired")
+
+
+def _pin_picker_click(ps: _PinState, x: int, y: int) -> None:
+    cx = _PIN_CTRL_W // 2
+    if ps.picker_pending is not None:
+        if _hit_button(x, y, cx, 200, _PIN_BTN_W, _PIN_BTN_H):
+            _pin_apply_import(ps, ps.picker_pending)
+        elif _hit_button(x, y, cx, 250, _PIN_BTN_W, _PIN_BTN_H):
+            ps.picker_pending = None
+        return
+
+    items   = ps.picker_items
+    n_pages = max(1, -(-len(items) // _PIN_PICK_ROWS))
+    if _hit_button(x, y, cx, _PIN_Y_DONE, _PIN_BTN_W, _PIN_BTN_H):
+        ps.picker_open = False
+        return
+    if n_pages > 1:
+        if _hit_button(x, y, cx - 70, 600, 60, 26):
+            ps.picker_page = max(0, ps.picker_page - 1)
+            return
+        if _hit_button(x, y, cx + 70, 600, 60, 26):
+            ps.picker_page = min(n_pages - 1, ps.picker_page + 1)
+            return
+    start = ps.picker_page * _PIN_PICK_ROWS
+    for i, it in enumerate(items[start:start + _PIN_PICK_ROWS]):
+        if _hit_button(x, y, cx, _PIN_PICK_Y0 + i * _PIN_PICK_STEP, _PIN_PICK_W, _PIN_PICK_H):
+            if ps.pins:
+                ps.picker_pending = it      # ask before replacing
+            else:
+                _pin_apply_import(ps, it)
+            return
+
+
 def _run_pin_labels(
     state: _EdgemapState,
     out_dir: Path,
@@ -2536,6 +2804,7 @@ def _run_pin_labels(
 ) -> None:
     """Open the Pin Labels modal window. Blocking; returns when user closes.
     Writes back to state.pins on exit."""
+    import copy
 
     # Use the selected Take's edge map if available; fall back to live cache
     inv_gray = None
@@ -2560,81 +2829,136 @@ def _run_pin_labels(
     ps = _PinState(
         warped_display   = state.warped_display,
         display_inv_gray = inv_gray,
-        pins             = list(state.pins),
+        pins             = copy.deepcopy(list(state.pins)),
+        out_dir          = out_dir,
+        stem             = stem,
     )
 
+    def _to_img(x: int, y: int, origin_x: int) -> tuple[int, int]:
+        ix = max(0, min(x - origin_x - _BORDER, dw - 1))
+        iy = max(0, min(y - _BORDER, dh - 1))
+        return ix, iy
+
+    def _ctrl_click(x: int, y: int) -> None:
+        cx  = _PIN_CTRL_W // 2
+        sel = _pin_by_id(ps, ps.selected_id)
+        hit_clear = _hit_button(x, y, cx, _PIN_Y_CLEAR, _PIN_BTN_W, _PIN_BTN_H)
+        if not hit_clear:
+            ps.confirm_clear = False
+
+        if _hit_button(x, y, cx, _PIN_Y_ASSIGN, _PIN_BTN_W, _PIN_BTN_H):
+            ps.assign_mode = not ps.assign_mode
+        elif _hit_button(x, y, cx, _PIN_Y_POP, _PIN_BTN_W, _PIN_BTN_H):
+            # Undo the most recent placement from this sitting
+            if ps.sitting_ids:
+                last = ps.sitting_ids.pop()
+                ps.pins = [p for p in ps.pins if p["id"] != last]
+                if ps.selected_id == last:
+                    ps.selected_id = None
+        elif hit_clear:
+            if ps.confirm_clear:
+                ps.pins.clear()
+                ps.sitting_ids.clear()
+                ps.selected_id   = None
+                ps.confirm_clear = False
+            else:
+                ps.confirm_clear = bool(ps.pins)
+        elif _hit_button(x, y, cx, _PIN_Y_TEXT, _PIN_BTN_W, _PIN_BTN_H):
+            if sel is not None:
+                sel["color"] = "white" if sel["color"] == "black" else "black"
+            else:
+                ps.text_color = "white" if ps.text_color == "black" else "black"
+        elif _hit_button(x, y, cx - 70, _PIN_Y_FONT, 40, 26) or \
+                _hit_button(x, y, cx + 70, _PIN_Y_FONT, 40, 26):
+            step = -1 if x < cx else 1
+            if sel is not None:
+                i = _pin_font_idx(float(sel["font_scale"]))
+                i = max(0, min(len(_PIN_FONT_STEPS) - 1, i + step))
+                sel["font_scale"] = _PIN_FONT_STEPS[i]
+            else:
+                ps.font_step_idx = max(0, min(len(_PIN_FONT_STEPS) - 1,
+                                              ps.font_step_idx + step))
+        elif _hit_button(x, y, cx, _PIN_Y_IMPORT, _PIN_BTN_W, _PIN_BTN_H):
+            from utils import list_pin_sessions
+            ps.picker_items   = list_pin_sessions(out_dir, exclude_stem=stem)
+            ps.picker_page    = 0
+            ps.picker_pending = None
+            ps.picker_open    = True
+            ps.dragging       = False
+        elif _hit_button(x, y, cx, _PIN_Y_SAVE_E, _PIN_BTN_W, _PIN_BTN_H):
+            _pin_save_edge(ps, out_dir, stem, jpg_quality, dw, dh)
+        elif _hit_button(x, y, cx, _PIN_Y_SAVE_C, _PIN_BTN_W, _PIN_BTN_H):
+            _pin_save_color(ps, out_dir, stem, jpg_quality, dw, dh)
+        elif _hit_button(x, y, cx, _PIN_Y_DONE, _PIN_BTN_W, _PIN_BTN_H):
+            ps.done = True
+        else:
+            # Retired-letter buttons: restore at last position
+            retired = _pin_retired(ps)[:_PIN_RET_PER_ROW * _PIN_RET_ROWS]
+            for i, p in enumerate(retired):
+                bx, by = _pin_retired_slot(i)
+                if _hit_button(x, y, bx, by, _PIN_RET_BTN_W, _PIN_RET_BTN_H):
+                    p["retired"]   = False
+                    ps.selected_id = p["id"]
+                    break
+
     def _pin_mouse(event, x, y, flags, param):
+        on_ctrl   = x < _PIN_CTRL_W
+        on_center = _PIN_CTRL_W <= x < _PIN_CTRL_W + ctx["panel_w"]
+        origin_x  = _PIN_CTRL_W if on_center else _PIN_CTRL_W + ctx["panel_w"]
+
+        if event == cv2.EVENT_MOUSEMOVE:
+            if ps.dragging:
+                sel = _pin_by_id(ps, ps.selected_id)
+                if sel is not None:
+                    ix, iy = _to_img(x, y, ps.drag_origin_x)
+                    sel["x_norm"] = round(min(max(ix / dw + ps.drag_offset[0], 0.0), 1.0), 6)
+                    sel["y_norm"] = round(min(max(iy / dh + ps.drag_offset[1], 0.0), 1.0), 6)
+                    ps.dirty = True
+            return
+
+        if event == cv2.EVENT_LBUTTONUP:
+            if ps.dragging:
+                ps.dragging = False
+                ps.dirty    = True
+            return
+
         if event != cv2.EVENT_LBUTTONDOWN:
             return
 
-        on_ctrl   = x < _PIN_CTRL_W
-        on_center = _PIN_CTRL_W <= x < _PIN_CTRL_W + ctx["panel_w"]
-        on_right  = x >= _PIN_CTRL_W + ctx["panel_w"]
-        cx        = _PIN_CTRL_W // 2
-
         if on_ctrl:
-            hit_clear = _hit_button(x, y, cx, 198, _PIN_BTN_W, _PIN_BTN_H)
-
-            if _hit_button(x, y, cx, 95, _PIN_BTN_W, _PIN_BTN_H):
-                ps.assign_mode   = not ps.assign_mode
-                ps.confirm_clear = False
-            elif _hit_button(x, y, cx, 150, _PIN_BTN_W, _PIN_BTN_H):
-                if ps.pins:
-                    ps.pins.pop()
-                ps.confirm_clear = False
-            elif hit_clear:
-                if ps.confirm_clear:
-                    ps.pins.clear()
-                    ps.confirm_clear = False
-                else:
-                    ps.confirm_clear = True if ps.pins else False
-            elif _hit_button(x, y, cx, 262, _PIN_BTN_W, _PIN_BTN_H):
-                ps.text_color    = "white" if ps.text_color == "black" else "black"
-                ps.confirm_clear = False
-            elif _hit_button(x, y, cx - 70, 338, 40, 26):
-                ps.font_step_idx = max(0, ps.font_step_idx - 1)
-                ps.confirm_clear = False
-            elif _hit_button(x, y, cx + 70, 338, 40, 26):
-                ps.font_step_idx = min(len(_PIN_FONT_STEPS) - 1, ps.font_step_idx + 1)
-                ps.confirm_clear = False
-            elif _hit_button(x, y, cx, 400, _PIN_BTN_W, _PIN_BTN_H):
-                _pin_save_edge(ps, out_dir, stem, jpg_quality, ctx["dw"], ctx["dh"])
-                ps.confirm_clear = False
-            elif _hit_button(x, y, cx, 444, _PIN_BTN_W, _PIN_BTN_H):
-                _pin_save_color(ps, out_dir, stem, jpg_quality, ctx["dw"], ctx["dh"])
-                ps.confirm_clear = False
-            elif _hit_button(x, y, cx, 510, _PIN_BTN_W, _PIN_BTN_H):
-                ps.done          = True
-                ps.confirm_clear = False
+            if ps.picker_open:
+                _pin_picker_click(ps, x, y)
             else:
-                ps.confirm_clear = False
+                _ctrl_click(x, y)
             ps.dirty = True
             return
 
-        if not ps.assign_mode:
+        if ps.picker_open:
             return
 
         ps.confirm_clear = False
-        if on_center:
-            img_x = x - _PIN_CTRL_W - _BORDER
-            img_y = y - _BORDER
-        elif on_right:
-            img_x = x - _PIN_CTRL_W - ctx["panel_w"] - _BORDER
-            img_y = y - _BORDER
+        ix, iy = _to_img(x, y, origin_x)
+
+        hit = _pin_hit(ps, ix, iy, dw, dh)
+        if hit is not None:
+            ps.selected_id   = hit["id"]
+            ps.dragging      = True
+            ps.drag_origin_x = origin_x
+            ps.drag_offset   = (hit["x_norm"] - ix / dw, hit["y_norm"] - iy / dh)
+        elif ps.assign_mode:
+            pin_id = _pin_next_id(ps.pins)
+            ps.pins.append({
+                "id":         pin_id,
+                "x_norm":     round(ix / dw, 6),
+                "y_norm":     round(iy / dh, 6),
+                "color":      ps.text_color,
+                "font_scale": _PIN_FONT_STEPS[ps.font_step_idx],
+                "retired":    False,
+            })
+            ps.sitting_ids.append(pin_id)
+            ps.selected_id = None
         else:
-            return
-
-        img_x = max(0, min(img_x, ctx["dw"] - 1))
-        img_y = max(0, min(img_y, ctx["dh"] - 1))
-
-        pin_id = _pin_id_from_index(len(ps.pins))
-        ps.pins.append({
-            "id":         pin_id,
-            "x_norm":     round(img_x / ctx["dw"], 6),
-            "y_norm":     round(img_y / ctx["dh"], 6),
-            "color":      ps.text_color,
-            "font_scale": _PIN_FONT_STEPS[ps.font_step_idx],
-        })
+            ps.selected_id = None
         ps.dirty = True
 
     cv2.namedWindow(_PIN_WINDOW, cv2.WINDOW_AUTOSIZE)
@@ -2646,9 +2970,21 @@ def _run_pin_labels(
                 _pin_render(ps, dw, dh)
             frame = np.hstack([ps.ctrl_panel, ps.center_panel, ps.right_panel])
             cv2.imshow(_PIN_WINDOW, frame)
-            key = cv2.waitKey(30) & 0xFF
+            key_ex = cv2.waitKeyEx(30)
             if cv2.getWindowProperty(_PIN_WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                 break
+            if key_ex == -1:
+                continue
+            if key_ex in _KEY_DELETE or key_ex == _KEY_BACKSPACE:
+                if not ps.picker_open:
+                    _pin_delete_selected(ps)
+                continue
+            key = key_ex & 0xFF
+            if key == 27 and ps.picker_open:
+                ps.picker_open    = False
+                ps.picker_pending = None
+                ps.dirty          = True
+                continue
             if key == 27 or key in (ord("q"), ord("Q")):
                 break
     finally:

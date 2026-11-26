@@ -340,7 +340,7 @@ class SessionData:
     local_regions:      list = field(default_factory=list)   # patches (seed_norm, seal, thresholds, patch_id, super_area_id)
     super_areas:        list = field(default_factory=list)   # super-area records (super_area_id, thresholds, patch_ids)
     color_versions:     list = field(default_factory=list)   # color version records (version_id, parent_take_idx, ...)
-    pins:               list = field(default_factory=list)   # pin label records [{id, x_norm, y_norm, color, font_scale}] 
+    pins:               list = field(default_factory=list)   # pin label records [{id, x_norm, y_norm, color, font_scale, retired?}]
 
 
 def _thresholds_dict(
@@ -407,6 +407,34 @@ def load_session(session_path: Path) -> SessionData | None:
 def session_path_for(out_dir: Path, stem: str) -> Path:
     """Canonical location of a session file given output directory and stem."""
     return out_dir / f"{stem}_session.json"
+
+
+def list_pin_sessions(out_dir: Path, exclude_stem: str | None = None) -> list[dict]:
+    """Return sessions in *out_dir* that carry pins, newest first.
+
+    Each entry: ``{"stem", "path", "mtime", "pins", "active", "retired"}``,
+    where ``pins`` is the session's full pin list (retired pins included).
+    The session named *exclude_stem* (normally the one being edited) is skipped.
+    """
+    results: list[dict] = []
+    for p in Path(out_dir).glob("*_session.json"):
+        stem = p.name[: -len("_session.json")]
+        if exclude_stem is not None and stem == exclude_stem:
+            continue
+        sess = load_session(p)
+        if sess is None or not sess.pins:
+            continue
+        n_ret = sum(1 for pin in sess.pins if pin.get("retired"))
+        results.append({
+            "stem":    sess.output_stem or stem,
+            "path":    p,
+            "mtime":   p.stat().st_mtime,
+            "pins":    sess.pins,
+            "active":  len(sess.pins) - n_ret,
+            "retired": n_ret,
+        })
+    results.sort(key=lambda r: r["mtime"], reverse=True)
+    return results
 
 
 def thresholds_from_session(
