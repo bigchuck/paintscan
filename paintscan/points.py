@@ -20,6 +20,15 @@ The result is a list of open polylines ("chains") offered to the user as
 proposals.  The user deletes, drags and manually joins them in the export
 dialog; when a closed ring exists it can be written as a points list.
 
+Region mode
+-----------
+For scanned paintings the shapes are filled areas, not drawn lines, so the
+sketch pipeline above traces their spines.  Region mode instead starts from
+a filled mask (flood fill of the Lab edge map, done by the caller) and
+traces its outline:
+
+    mask -> outer contour -> approxPolyDP(closed=True) -> ring
+
 Nothing here writes to the session JSON — export is a terminal action.
 """
 
@@ -52,6 +61,11 @@ EPS_MIN,       EPS_MAX       =   2,  60    # thousandths
 MINPX_MIN,     MINPX_MAX     =   0, 400
 MIN_CHAIN_MIN, MIN_CHAIN_MAX =  10, 400
 PRUNE_MIN,     PRUNE_MAX     =   0,  30
+
+# Region mode
+SIMPLIFY_MIN, SIMPLIFY_MAX = 1, 20        # half-pixels of display -> 0.5 .. 10 px
+SIMPLIFY_DEFAULT  = 3
+MIN_REGION_AREA_FRAC = 0.0005             # outlines smaller than this are dropped
 
 # Guards
 MIN_RING_VERTICES = 3
@@ -350,6 +364,67 @@ def extract_chains(
 # Ring validation and output
 # ---------------------------------------------------------------------------
 
+def rings_from_mask(mask: np.ndarray, eps_px: float) -> list:
+    """Trace the outer outline of every piece of *mask* (non-zero = inside).
+
+    Returns a list of (N,2) float32 arrays in mask pixels, largest area first.
+    Holes are not traced: the outline encloses everything inside it.
+    Pieces smaller than MIN_REGION_AREA_FRAC of the mask are dropped.
+    """
+    m = (mask > 0).astype(np.uint8)
+    contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    min_area = max(20.0, MIN_REGION_AREA_FRAC * m.shape[0] * m.shape[1])
+    out = []
+    for c in contours:
+        area = abs(cv2.contourArea(c))
+        if area < min_area:
+            continue
+        ring = cv2.approxPolyDP(c, max(0.25, float(eps_px)), True).reshape(-1, 2)
+        if len(ring) >= MIN_RING_VERTICES:
+            out.append((area, ring.astype(np.float32)))
+    out.sort(key=lambda t: -t[0])
+    return [r for _a, r in out]
+
+
+def _segments_cross(p1, p2, p3, p4) -> bool:
+    """True if segment p1-p2 properly crosses segment p3-p4."""
+    def orient(a, b, c):
+        v = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        return (v > 1e-9) - (v < -1e-9)
+
+    def on_seg(a, b, c):        # c collinear with a-b: is it within the box?
+        return (min(a[0], b[0]) <= c[0] <= max(a[0], b[0])
+                and min(a[1], b[1]) <= c[1] <= max(a[1], b[1]))
+
+    o1, o2 = orient(p1, p2, p3), orient(p1, p2, p4)
+    o3, o4 = orient(p3, p4, p1), orient(p3, p4, p2)
+    if o1 != o2 and o3 != o4:
+        return True
+    return ((o1 == 0 and on_seg(p1, p2, p3)) or (o2 == 0 and on_seg(p1, p2, p4))
+            or (o3 == 0 and on_seg(p3, p4, p1)) or (o4 == 0 and on_seg(p3, p4, p2)))
+
+
+def self_intersects(points) -> bool:
+    """True if the closed ring *points* crosses or touches itself.
+
+    Shape Studio rejects such rings on IMPORT, so they are refused here.
+    """
+    pts = [(float(x), float(y)) for x, y in points]
+    n = len(pts)
+    if n < 4:
+        return False
+    segs = [(pts[i], pts[(i + 1) % n]) for i in range(n)]
+    for i in range(n):
+        a1, a2 = segs[i]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue            # first and last segments share a vertex
+            b1, b2 = segs[j]
+            if _segments_cross(a1, a2, b1, b2):
+                return True
+    return False
+
+
 def validate_ring(points: np.ndarray, canvas_w: int, canvas_h: int) -> Optional[str]:
     """Return an error string if *points* is not exportable, else None."""
     if points is None or len(points) < MIN_RING_VERTICES:
@@ -359,19 +434,27 @@ def validate_ring(points: np.ndarray, canvas_w: int, canvas_h: int) -> Optional[
     area = abs(cv2.contourArea(arr))
     frac = area / float(max(1, canvas_w * canvas_h))
     if frac > MAX_RING_AREA_FRAC:
-        return (f"ring covers {frac * 100:.0f}% of the canvas — "
+        return (f"ring covers {frac * 100:.0f}% of the canvas - "
                 f"selection looks wrong")
     if area <= 0:
         return "ring encloses no area"
+    if self_intersects(np.asarray(points).reshape(-1, 2)):
+        return "ring crosses itself - drag or delete the crossing vertex"
     return None
 
 
-def write_points(path: Path, src_w: int, src_h: int, points) -> Path:
-    """Write the points list in the consumer's schema.  Returns *path*."""
+def write_points(path: Path, src_w: int, src_h: int, points,
+                 label: Optional[str] = None) -> Path:
+    """Write the points list in the consumer's schema.  Returns *path*.
+
+    *label* (a pin letter) is an extra key; Shape Studio's IMPORT ignores it.
+    """
     payload = {
         "source": {"w": int(src_w), "h": int(src_h)},
         "points": [[round(float(x), 1), round(float(y), 1)] for x, y in points],
     }
+    if label:
+        payload["label"] = str(label)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8") as fh:

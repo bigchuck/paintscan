@@ -2419,6 +2419,18 @@ def edit_colorize(
 # Pin labeling modal
 # ===========================================================================
 
+def _current_edge_inv(state: "_EdgemapState") -> np.ndarray:
+    """The edge map the user is looking at: the selected Take's, else the live
+    working map.  Display resolution; inv_gray convention (0 = edge)."""
+    if state.preview_take_idx is not None:
+        take = next((t for t in state.takes if t.index == state.preview_take_idx), None)
+        if take is not None:
+            return take.display_inv_gray
+    if state.inv_gray_cache is not None:
+        return state.inv_gray_cache
+    return compute_lab_edges(state.warped_display, *[sl.value for sl in state.sliders])
+
+
 def _pin_id_from_index(n: int) -> str:
     """Map a zero-based sequence index to a pin ID string.
     0->A ... 25->Z, 26->A1 ... 51->Z1, 52->A2 ... etc."""
@@ -2862,21 +2874,7 @@ def _run_pin_labels(
     Writes back to state.pins on exit."""
     import copy
 
-    # Use the selected Take's edge map if available; fall back to live cache
-    inv_gray = None
-    if state.preview_take_idx is not None:
-        _pin_take = next(
-            (t for t in state.takes if t.index == state.preview_take_idx), None
-        )
-        if _pin_take is not None:
-            inv_gray = _pin_take.display_inv_gray
-    if inv_gray is None:
-        inv_gray = state.inv_gray_cache
-    if inv_gray is None:
-        inv_gray = compute_lab_edges(
-            state.warped_display,
-            *[sl.value for sl in state.sliders]
-        )
+    inv_gray = _current_edge_inv(state)
 
     dh, dw  = state.warped_display.shape[:2]
     panel_w = dw + 2 * _BORDER
@@ -3379,7 +3377,18 @@ def _run_print_preview(
 # Shape export dialog  (points list)
 # ===========================================================================
 
-_EX_WINDOW = "paintscan - shape export  (E=export  R=regen  Esc=close)"
+_EX_WINDOW = "paintscan - shape export  (M=mode  E=export  R=regen  Esc=close)"
+
+# Two modes share the window, the vertex editor and the writer:
+#   "region" -- paintings: click inside an area of the Lab edge map; its
+#               outline becomes a closed ring.
+#   "sketch" -- pencil drawings: ink is thinned to centreline chains which
+#               the user joins into a ring.
+_EX_MODES      = ("region", "sketch")
+_ex_last_mode  = "region"          # remembered across export windows
+_EX_TAB_W, _EX_TAB_H = 70, 22
+_EX_TAB_CY     = 17
+_EX_TAB_CX     = {"region": 186, "sketch": 262}
 
 _EX_CTRL_W   = 300
 _EX_CTRL_TOP = 38
@@ -3396,13 +3405,28 @@ _EX_SLIDER_DEFS = [
     ("PRUNE",     points.PRUNE_MIN,     points.PRUNE_MAX,     points.PRUNE_DEFAULT,     (255, 220, 120)),
 ]
 
+# Region-mode sliders.  SEAL bridges gaps in the edge lines so the fill does
+# not leak; SIMPLIFY is the outline tolerance in half display pixels.
+_EX_REGION_SLIDER_DEFS = [
+    ("SEAL px",       _SEAL_MIN,             _SEAL_MAX,             _SEAL_DEFAULT,            (120, 200, 255)),
+    ("SIMPLIFY x0.5", points.SIMPLIFY_MIN,   points.SIMPLIFY_MAX,   points.SIMPLIFY_DEFAULT,  (120, 255, 160)),
+]
+_EX_REGION_HINTS = [
+    "closes gaps in edge lines;",
+    "raise it if the fill leaks",
+    "higher = fewer vertices",
+]
+_EX_FILL_COL   = (120, 230, 140)   # region tint on the edge map (BGR)
+_EX_LEAK_FRAC  = 0.60              # fill larger than this -> warn about a leak
+_EX_PIN_REACH  = 40                # display px: pin outside a ring still names it
+
 _EX_BTN_W, _EX_BTN_H = 200, 30
 _EX_BTN_CX     = _EX_CTRL_W // 2
 _EX_REGEN_CY   = _EX_CTRL_TOP + 5 * _EX_BAND_H + 26
 _EX_EXPORT_CY  = _EX_REGEN_CY + 40
 _EX_CLOSE_CY   = _EX_EXPORT_CY + 40
 _EX_STATUS_Y   = _EX_CLOSE_CY + 40
-_EX_TOTAL_H    = _EX_STATUS_Y + 136
+_EX_TOTAL_H    = _EX_STATUS_Y + 190
 
 _EX_VERTEX_R   = 5      # drawn radius
 _EX_HIT_R      = 11     # vertex click tolerance
@@ -3457,8 +3481,97 @@ class _ExportState:
     work_panel:     Optional[np.ndarray] = None
     ink_panel:      Optional[np.ndarray] = None
 
+    # Mode.  The inactive mode's (chains, edited, pending_eps) wait in stash.
+    mode:           str  = "region"
+    stash:          dict = field(default_factory=dict)
+
+    # Region mode.  The edge map is kept at its own (edge-map window)
+    # resolution so its one-pixel lines are never resampled before filling.
+    edge_inv:       Optional[np.ndarray] = None  # 255 = background, 0 = edge
+    edge_disp:      Optional[np.ndarray] = None  # edge map resampled to display, BGR
+    esx:            float = 1.0                  # edge-map px -> display px
+    esy:            float = 1.0
+    pins:           list = field(default_factory=list)
+    rsliders:       list = field(default_factory=list)
+    seeds:          list = field(default_factory=list)   # [(x, y)] in edge-map px
+    region_mask:    Optional[np.ndarray] = None          # edge-map px, 255 = inside
+
     def val(self, i: int) -> int:
         return self.sliders[i].value
+
+
+def _ex_sliders(es: _ExportState) -> list:
+    return es.rsliders if es.mode == "region" else es.sliders
+
+
+def _ex_set_mode(es: _ExportState, mode: str) -> None:
+    """Switch mode.  Each mode keeps its own chains and edits."""
+    global _ex_last_mode
+    if mode == es.mode or mode not in _EX_MODES:
+        return
+    es.stash[es.mode] = (es.chains, es.edited, es.pending_eps)
+    es.mode = _ex_last_mode = mode
+    es.armed_end = es.vdrag = es.drag_idx = None
+    if mode in es.stash:
+        es.chains, es.edited, es.pending_eps = es.stash.pop(mode)
+        es.status     = f"{mode} mode"
+        es.status_col = (200, 200, 200)
+    elif mode == "sketch":
+        _ex_regen(es)
+    else:
+        _ex_region_regen(es)
+    es.dirty = True
+
+
+def _ex_region_regen(es: _ExportState) -> None:
+    """Fill every seed's area of the edge map and trace the outline.
+    Discards manual edits."""
+    es.edited    = False
+    es.armed_end = None
+    es.vdrag     = None
+    es.dirty     = True
+    if not es.seeds:
+        es.chains, es.region_mask = [], None
+        es.status     = "click inside a shape on the edge map"
+        es.status_col = (200, 200, 200)
+        return
+
+    seal = es.rsliders[0].value
+    eh, ew = es.edge_inv.shape[:2]
+    mask = np.zeros((eh, ew), np.uint8)
+    for sx, sy in es.seeds:
+        mask |= _flood_fill_region(es.edge_inv, sx, sy, seal)
+    # Sealing fattens the lines, so the fill stops short of them and its
+    # corners round off.  Grow it back one pixel at a time through non-edge
+    # pixels only (the real lines stop it, so corners come back sharp), then
+    # one more pixel onto the line so neighbouring shapes share a boundary.
+    free = (es.edge_inv > 0).astype(np.uint8) * 255
+    sq3  = np.ones((3, 3), np.uint8)
+    for _ in range(seal + 1):
+        mask = cv2.dilate(mask, sq3) & free
+    mask = cv2.dilate(mask, sq3)
+    es.region_mask = mask
+
+    eps_edge = (es.rsliders[1].value * 0.5) / max(es.esx, 1e-6)
+    rings = points.rings_from_mask(mask, eps_edge)
+    es.chains = []
+    for r in rings:
+        pts = np.round(r * np.array([es.esx, es.esy], np.float32)).astype(np.int32)
+        es.chains.append({"pts": pts, "closed": True})
+
+    frac = float((mask > 0).sum()) / float(max(1, eh * ew))
+    total = sum(len(c["pts"]) for c in es.chains)
+    if frac > _EX_LEAK_FRAC:
+        es.status     = (f"fill covers {frac * 100:.0f}% of the image - it leaked "
+                         f"through a gap or started outside; raise SEAL")
+        es.status_col = (80, 140, 240)
+    elif len(es.chains) > 1:
+        es.status     = (f"{len(es.chains)} separate outlines, {total} vertices - "
+                         f"each exports as its own shape")
+        es.status_col = (80, 200, 240)
+    else:
+        es.status     = f"{len(es.chains)} outline, {total} vertices"
+        es.status_col = _EX_CLOSED_COL
 
 
 def _ex_regen(es: _ExportState) -> None:
@@ -3518,7 +3631,7 @@ def _ex_join(es: _ExportState, a: tuple, b: tuple) -> None:
     if ci == cj:
         if ce != je:
             es.chains[ci]["closed"] = True
-            es.status     = f"chain {ci + 1} closed — {len(es.chains[ci]['pts'])} vertices"
+            es.status     = f"chain {ci + 1} closed - {len(es.chains[ci]['pts'])} vertices"
             es.status_col = _EX_CLOSED_COL
             _ex_mark_edited(es)
         return
@@ -3534,7 +3647,7 @@ def _ex_join(es: _ExportState, a: tuple, b: tuple) -> None:
     for idx in sorted([ci, cj], reverse=True):
         del es.chains[idx]
     es.chains.append({"pts": merged, "closed": False})
-    es.status     = f"joined — {len(merged)} vertices"
+    es.status     = f"joined - {len(merged)} vertices"
     es.status_col = (200, 200, 200)
     _ex_mark_edited(es)
 
@@ -3599,10 +3712,14 @@ def _ex_draw_ctrl(es: _ExportState) -> np.ndarray:
     cv2.rectangle(P, (0, 0), (_EX_CTRL_W, _EX_CTRL_TOP - 4), (70, 45, 20), -1)
     cv2.putText(P, "SHAPE EXPORT", (10, 24),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.56, (255, 255, 255), 1, cv2.LINE_AA)
+    for m in _EX_MODES:
+        col = (0, 120, 200) if m == es.mode else (60, 60, 60)
+        _draw_button(P, m.upper(), _EX_TAB_CX[m], _EX_TAB_CY, col, _EX_TAB_W, _EX_TAB_H)
 
-    for i, sl in enumerate(es.sliders):
+    sketch = es.mode == "sketch"
+    for i, sl in enumerate(_ex_sliders(es)):
         ty = _EX_CTRL_TOP + i * _EX_BAND_H + 34
-        locked = (i == 1 and es.edited)
+        locked = sketch and (i == 1 and es.edited)
         col    = (90, 90, 90) if locked else sl.color
         label  = sl.label + ("  [LOCKED]" if locked else "")
         cv2.putText(P, label, (_TRACK_X0, ty - 22),
@@ -3611,13 +3728,28 @@ def _ex_draw_ctrl(es: _ExportState) -> np.ndarray:
         hx = sl.handle_x()
         cv2.circle(P, (hx, ty), _EX_HANDLE_R, col, -1)
         cv2.circle(P, (hx, ty), _EX_HANDLE_R + 1, (240, 240, 240), 1)
-        shown = es.pending_eps if (i == 1 and es.pending_eps is not None) else sl.value
+        shown = (es.pending_eps if (sketch and i == 1 and es.pending_eps is not None)
+                 else sl.value)
         txt   = str(shown)
         (tw, _), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, 0.46, 1)
         cv2.putText(P, txt, (_TRACK_X1 - tw, ty + 22),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.46, (190, 190, 190), 1, cv2.LINE_AA)
 
-    if es.pending_eps is not None:
+    if not sketch:
+        # Explain the two sliders in the bands sketch mode uses for its other three.
+        y = _EX_CTRL_TOP + 2 * _EX_BAND_H + 20
+        for line in ["SEAL: " + _EX_REGION_HINTS[0], "      " + _EX_REGION_HINTS[1],
+                     "SIMPLIFY: " + _EX_REGION_HINTS[2]]:
+            cv2.putText(P, line, (12, y), cv2.FONT_HERSHEY_SIMPLEX, 0.38,
+                        (120, 120, 120), 1, cv2.LINE_AA)
+            y += 17
+        if es.edited:
+            cv2.putText(P, "edited - slider moves need REGEN", (12, y + 8),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.38, (80, 140, 240), 1, cv2.LINE_AA)
+        _draw_button(P, "REGEN (discards edits)" if es.edited else "REGEN",
+                     _EX_BTN_CX, _EX_REGEN_CY,
+                     (0, 110, 190) if es.edited else (60, 60, 60), _EX_BTN_W, _EX_BTN_H)
+    elif es.pending_eps is not None:
         _draw_button(P, "REGEN (discards edits)", _EX_BTN_CX, _EX_REGEN_CY,
                      (0, 110, 190), _EX_BTN_W, _EX_BTN_H)
     else:
@@ -3637,12 +3769,21 @@ def _ex_draw_ctrl(es: _ExportState) -> np.ndarray:
         y += 18
 
     y += 10
-    for line in ["L-click end + end = join",
-                 "L-drag vertex     = move",
-                 "L-click segment   = insert vertex",
-                 "R-click vertex    = delete vertex",
-                 "Shift+R-click     = delete chain",
-                 "Same chain ends   = close"]:
+    if sketch:
+        help_lines = ["L-click end + end = join",
+                      "L-drag vertex     = move",
+                      "L-click segment   = insert vertex",
+                      "R-click vertex    = delete vertex",
+                      "Shift+R-click     = delete chain",
+                      "Same chain ends   = close"]
+    else:
+        help_lines = ["L-click inside    = select area",
+                      "Shift+L-click     = add area",
+                      "L-drag vertex     = move",
+                      "L-click outline   = insert vertex",
+                      "R-click vertex    = delete vertex",
+                      "Shift+R-click     = delete outline"]
+    for line in help_lines:
         cv2.putText(P, line, (12, y), cv2.FONT_HERSHEY_SIMPLEX, 0.38,
                     (120, 120, 120), 1, cv2.LINE_AA)
         y += 17
@@ -3662,11 +3803,8 @@ def _ex_wrap(text: str, width: int) -> list:
     return out or [""]
 
 
-def _ex_draw_work(es: _ExportState) -> np.ndarray:
-    base = np.clip(255.0 - (255.0 - es.flat.astype(np.float32)) * 2.4,
-                   0, 255).astype(np.uint8)
-    img  = cv2.cvtColor(base, cv2.COLOR_GRAY2BGR)
-
+def _ex_draw_chains(es: _ExportState, img: np.ndarray) -> None:
+    """Draw every chain, its vertices and open ends onto *img* in place."""
     for ci, ch in enumerate(es.chains):
         col = _EX_CLOSED_COL if ch["closed"] else _EX_CHAIN_COLS[ci % len(_EX_CHAIN_COLS)]
         pts = ch["pts"].reshape(-1, 1, 2)
@@ -3685,9 +3823,45 @@ def _ex_draw_work(es: _ExportState) -> np.ndarray:
             x, y = es.chains[ci]["pts"][end]
             cv2.circle(img, (int(x), int(y)), 13, _EX_ARM_COL, 2)
 
-    cv2.rectangle(img, (0, 0), (img.shape[1], 24), (60, 40, 15), -1)
-    cv2.putText(img, "WORKING  —  chains are proposals", (8, 17),
+
+def _ex_banner(img: np.ndarray, text: str, color: tuple) -> None:
+    cv2.rectangle(img, (0, 0), (img.shape[1], 24), color, -1)
+    cv2.putText(img, text, (8, 17),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
+
+
+def _ex_draw_work(es: _ExportState) -> np.ndarray:
+    if es.mode == "region":
+        img = es.edge_disp.copy()
+        if es.region_mask is not None:
+            dh, dw = img.shape[:2]
+            m = cv2.resize(es.region_mask, (dw, dh), interpolation=cv2.INTER_NEAREST) > 0
+            tint = np.array(_EX_FILL_COL, np.float32)
+            img[m] = (img[m].astype(np.float32) * 0.45 + tint * 0.55).astype(np.uint8)
+        dh, dw = img.shape[:2]
+        img = _draw_pin_overlay(img, es.pins, dw, dh, color_override="black")
+        _ex_draw_chains(es, img)
+        _ex_banner(img, "EDGE MAP  -  click inside a shape", (60, 40, 15))
+        return _add_border(img, _BORDER)
+
+    base = np.clip(255.0 - (255.0 - es.flat.astype(np.float32)) * 2.4,
+                   0, 255).astype(np.uint8)
+    img  = cv2.cvtColor(base, cv2.COLOR_GRAY2BGR)
+    _ex_draw_chains(es, img)
+    _ex_banner(img, "WORKING  -  chains are proposals", (60, 40, 15))
+    return _add_border(img, _BORDER)
+
+
+def _ex_draw_right(es: _ExportState) -> np.ndarray:
+    """Right panel: the painting with the outline (region) or the ink mask (sketch)."""
+    if es.mode != "region":
+        return _ex_draw_ink(es)
+    img = es.warped_display.copy()
+    for ch in es.chains:
+        pts = ch["pts"].reshape(-1, 1, 2)
+        cv2.polylines(img, [pts], True, (255, 255, 255), 4, cv2.LINE_AA)
+        cv2.polylines(img, [pts], True, _EX_CLOSED_COL, 2, cv2.LINE_AA)
+    _ex_banner(img, "PAINTING  -  outline to export", (40, 40, 40))
     return _add_border(img, _BORDER)
 
 
@@ -3700,17 +3874,34 @@ def _ex_draw_ink(es: _ExportState) -> np.ndarray:
     return _add_border(img, _BORDER)
 
 
+def _ex_ring_label(es: _ExportState, ring_pts: np.ndarray) -> Optional[str]:
+    """Letter of the pin that names this ring: the active pin deepest inside
+    it, else the nearest one within _EX_PIN_REACH display px outside it."""
+    dh, dw = es.warped_display.shape[:2]
+    contour = ring_pts.reshape(-1, 1, 2).astype(np.float32)
+    best, best_d = None, -float(_EX_PIN_REACH)
+    for p in es.pins:
+        if p.get("retired"):
+            continue
+        px, py, *_ = _pin_text_box(p, dw, dh)
+        d = cv2.pointPolygonTest(contour, (float(px), float(py)), True)
+        if d >= best_d:
+            best, best_d = str(p["id"]), d
+    return best
+
+
 def _ex_do_export(es: _ExportState, out_dir: Path) -> None:
     """Write every closed ring to its own file."""
     rings = [c for c in es.chains if c["closed"]]
     if not rings:
-        es.status     = "no closed ring — join ends to close a shape"
+        es.status     = ("nothing selected - click inside a shape" if es.mode == "region"
+                         else "no closed ring - join ends to close a shape")
         es.status_col = (80, 140, 240)
         return
 
     dest, from_cfg = points.resolve_points_dir(out_dir)
     h_full, w_full = es.warped_full.shape[:2]
-    written, refused = [], []
+    written, refused, names = [], [], []
 
     for ring in rings:
         full_pts = points.scale_to_full(ring["pts"], es.rx, es.ry)
@@ -3720,13 +3911,18 @@ def _ex_do_export(es: _ExportState, out_dir: Path) -> None:
             print(f"[WARN] Export refused: {err}")
             refused.append(err)
             continue
+        label = _ex_ring_label(es, ring["pts"]) if es.mode == "region" else None
         path = points.next_points_path(dest)
-        points.write_points(path, w_full, h_full, full_pts)
-        print(f"[OK]   Points written: {path.resolve()}  ({len(full_pts)} vertices)")
+        points.write_points(path, w_full, h_full, full_pts, label=label)
+        print(f"[OK]   Points written: {path.resolve()}  ({len(full_pts)} vertices"
+              f"{', pin ' + label if label else ''})")
         written.append(path)
+        names.append(f"{label}={path.stem}" if label else path.stem)
 
     if written:
-        es.status     = f"wrote {len(written)} file(s) to {dest}"
+        es.status     = f"wrote {', '.join(names)} to {dest}"
+        if refused:
+            es.status += f"; refused {len(refused)}: {refused[0]}"
         es.status_col = _EX_CLOSED_COL
     else:
         es.status     = f"refused: {refused[0] if refused else 'unknown'}"
@@ -3740,17 +3936,26 @@ def _ex_mouse(event, x, y, flags, es: _ExportState) -> None:
     dy  = y - _BORDER
     on_work = (0 <= dx < dw) and (0 <= dy < dh)
 
+    region = es.mode == "region"
+
     if event == cv2.EVENT_LBUTTONDOWN:
         if x < _EX_CTRL_W:
-            for i, sl in enumerate(es.sliders):
+            for m in _EX_MODES:
+                if _hit_button(x, y, _EX_TAB_CX[m], _EX_TAB_CY, _EX_TAB_W, _EX_TAB_H):
+                    _ex_set_mode(es, m)
+                    return
+            for i, sl in enumerate(_ex_sliders(es)):
                 ty = _EX_CTRL_TOP + i * _EX_BAND_H + 34
                 if (x - sl.handle_x()) ** 2 + (y - ty) ** 2 <= (_EX_HANDLE_R + 6) ** 2:
                     es.drag_idx = i
                     return
             if _hit_button(x, y, _EX_BTN_CX, _EX_REGEN_CY, _EX_BTN_W, _EX_BTN_H):
-                if es.pending_eps is not None:
-                    es.sliders[1].value = es.pending_eps
-                _ex_regen(es)
+                if region:
+                    _ex_region_regen(es)
+                else:
+                    if es.pending_eps is not None:
+                        es.sliders[1].value = es.pending_eps
+                    _ex_regen(es)
             elif _hit_button(x, y, _EX_BTN_CX, _EX_EXPORT_CY, _EX_BTN_W, _EX_BTN_H):
                 es.export_requested = True
             elif _hit_button(x, y, _EX_BTN_CX, _EX_CLOSE_CY, _EX_BTN_W, _EX_BTN_H):
@@ -3760,6 +3965,19 @@ def _ex_mouse(event, x, y, flags, es: _ExportState) -> None:
 
         if not on_work:
             return
+
+        if region:
+            # Shift+click always adds an area.  A plain click edits the outline
+            # when it lands on a vertex or edge of it, otherwise selects anew.
+            shift = bool(flags & cv2.EVENT_FLAG_SHIFTKEY)
+            if shift or (_ex_hit_vertex(es, dx, dy) is None
+                         and _ex_hit_segment(es, dx, dy) is None):
+                eh, ew = es.edge_inv.shape[:2]
+                seed = (max(0, min(int(dx / es.esx), ew - 1)),
+                        max(0, min(int(dy / es.esy), eh - 1)))
+                es.seeds = (es.seeds + [seed]) if shift else [seed]
+                _ex_region_regen(es)
+                return
 
         # A press over a vertex or end is ambiguous: it becomes a drag if the
         # mouse moves, and a click (join) if it does not.  Decide on release.
@@ -3803,10 +4021,10 @@ def _ex_mouse(event, x, y, flags, es: _ExportState) -> None:
 
     elif event == cv2.EVENT_MOUSEMOVE:
         if es.drag_idx is not None:
-            sl = es.sliders[es.drag_idx]
+            sl = _ex_sliders(es)[es.drag_idx]
             nv = sl.value_from_x(x)
             if nv != sl.value:
-                if es.drag_idx == 1 and es.edited:
+                if not region and es.drag_idx == 1 and es.edited:
                     es.pending_eps = nv          # locked: stage, do not apply
                 else:
                     sl.value = nv
@@ -3829,6 +4047,8 @@ def _ex_mouse(event, x, y, flags, es: _ExportState) -> None:
             if es.edited:
                 es.status     = "sliders changed - REGEN to apply (discards edits)"
                 es.status_col = (80, 140, 240)
+            elif region:
+                _ex_region_regen(es)
             else:
                 _ex_regen(es)          # live tuning before any manual edit
         elif not es.moved and es.press_end is not None:
@@ -3864,7 +4084,26 @@ def _run_export(state: "_EdgemapState", out_dir: Path) -> None:
         _Slider(label=d[0], min_val=d[1], max_val=d[2], value=d[3], color=d[4])
         for d in _EX_SLIDER_DEFS
     ]
-    _ex_regen(es)
+    es.rsliders = [
+        _Slider(label=d[0], min_val=d[1], max_val=d[2], value=d[3], color=d[4])
+        for d in _EX_REGION_SLIDER_DEFS
+    ]
+
+    # Region mode works on the edge map the pin window shows, at its own size.
+    es.edge_inv = _current_edge_inv(state)
+    eh, ew = es.edge_inv.shape[:2]
+    es.esx, es.esy = dw / max(1, ew), dh / max(1, eh)
+    interp = cv2.INTER_AREA if dw < ew else cv2.INTER_NEAREST
+    small  = cv2.resize(es.edge_inv, (dw, dh), interpolation=interp)
+    es.edge_disp = cv2.cvtColor(np.where(small < 230, 0, 255).astype(np.uint8),
+                                cv2.COLOR_GRAY2BGR)
+    es.pins = list(state.pins)
+
+    es.mode = _ex_last_mode
+    if es.mode == "region":
+        _ex_region_regen(es)
+    else:
+        _ex_regen(es)
 
     cv2.namedWindow(_EX_WINDOW, cv2.WINDOW_AUTOSIZE)
     cv2.setMouseCallback(_EX_WINDOW, _ex_mouse, es)
@@ -3873,7 +4112,7 @@ def _run_export(state: "_EdgemapState", out_dir: Path) -> None:
             if es.dirty:
                 es.ctrl_panel = _ex_draw_ctrl(es)
                 es.work_panel = _ex_draw_work(es)
-                es.ink_panel  = _ex_draw_ink(es)
+                es.ink_panel  = _ex_draw_right(es)
                 es.dirty = False
             target_h = max(es.ctrl_panel.shape[0],
                            es.work_panel.shape[0],
@@ -3902,9 +4141,14 @@ def _run_export(state: "_EdgemapState", out_dir: Path) -> None:
                 _ex_do_export(es, out_dir)
                 es.dirty = True
             elif key in (ord("r"), ord("R")):
-                if es.pending_eps is not None:
-                    es.sliders[1].value = es.pending_eps
-                _ex_regen(es)
+                if es.mode == "region":
+                    _ex_region_regen(es)
+                else:
+                    if es.pending_eps is not None:
+                        es.sliders[1].value = es.pending_eps
+                    _ex_regen(es)
+            elif key in (ord("m"), ord("M")):
+                _ex_set_mode(es, "sketch" if es.mode == "region" else "region")
     finally:
         try:
             cv2.destroyWindow(_EX_WINDOW)
