@@ -145,6 +145,21 @@ def next_points_path(out_dir: Path) -> Path:
     return out_dir / f"from_ps_{highest + 1:04d}.json"
 
 
+def labelled_points_path(out_dir: Path, label: Optional[str]) -> Path:
+    """``<label>.json`` (e.g. ``G.json``) so Shape Studio names the shape after
+    the pin; ``<label>_2.json``, ``_3`` ... if taken, never overwriting.
+    Falls back to next_points_path when there is no usable label."""
+    out_dir = Path(out_dir)
+    safe = "".join(ch for ch in str(label or "") if ch.isalnum() or ch in "-_")
+    if not safe:
+        return next_points_path(out_dir)
+    path, n = out_dir / f"{safe}.json", 1
+    while path.exists():
+        n += 1
+        path = out_dir / f"{safe}_{n}.json"
+    return path
+
+
 # ---------------------------------------------------------------------------
 # Image preparation
 # ---------------------------------------------------------------------------

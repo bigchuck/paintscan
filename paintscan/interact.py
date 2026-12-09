@@ -3912,12 +3912,12 @@ def _ex_do_export(es: _ExportState, out_dir: Path) -> None:
             refused.append(err)
             continue
         label = _ex_ring_label(es, ring["pts"]) if es.mode == "region" else None
-        path = points.next_points_path(dest)
+        path = points.labelled_points_path(dest, label)
         points.write_points(path, w_full, h_full, full_pts, label=label)
         print(f"[OK]   Points written: {path.resolve()}  ({len(full_pts)} vertices"
               f"{', pin ' + label if label else ''})")
         written.append(path)
-        names.append(f"{label}={path.stem}" if label else path.stem)
+        names.append(path.name)
 
     if written:
         es.status     = f"wrote {', '.join(names)} to {dest}"
