@@ -1,0 +1,127 @@
+{
+  "_about": "Tooltip (tip) and right-click (help) text for paintscan's dialogs. Sections match the windows; 'common' is the fallback. Keys are control labels without their current value (e.g. 'CLR' for 'CLR: BLK'). A newline in help starts a new paragraph.",
+
+  "common": {
+    "DONE":  {"tip": "Close this window"},
+    "CLOSE": {"tip": "Close this window"},
+    "CANCEL": {"tip": "Cancel and go back"}
+  },
+
+  "edgemap": {
+    "L* lo": {"tip": "Lightness: weak-edge threshold",
+              "help": "Canny low threshold on the L* (lightness) channel. Weak edges above this are kept when they connect to a strong edge. Lower = more connected detail.\nIn local mode (marked with a circled l) it applies only inside the selected area; in merge mode (circled m) only to the selected super-area."},
+    "L* hi": {"tip": "Lightness: strong-edge threshold",
+              "help": "Canny high threshold on the L* (lightness) channel. An edge must be at least this strong to start a line. Lower = more lines. Set to 0 to switch the lightness channel off.\nIn local / merge mode it applies only to the selected area."},
+    "a* lo": {"tip": "Green-red: weak-edge threshold",
+              "help": "Canny low threshold on the a* (green to red) channel. Finds borders between colours of similar lightness.\nIn local / merge mode it applies only to the selected area."},
+    "a* hi": {"tip": "Green-red: strong-edge threshold",
+              "help": "Canny high threshold on the a* (green to red) channel. Lower = more colour borders detected.\nIn local / merge mode it applies only to the selected area."},
+    "b* lo": {"tip": "Blue-yellow: weak-edge threshold",
+              "help": "Canny low threshold on the b* (blue to yellow) channel. Catches edges invisible in lightness, such as yellow strokes on a light ground.\nIn local / merge mode it applies only to the selected area."},
+    "b* hi": {"tip": "Blue-yellow: strong-edge threshold",
+              "help": "Canny high threshold on the b* (blue to yellow) channel. Lower = more blue/yellow borders detected.\nIn local / merge mode it applies only to the selected area."},
+
+    "RESET": {"tip": "Restore the starting slider values",
+              "help": "Normal mode: restores the sliders to their starting values and clears all patches and super-areas.\nLocal mode: restores the local sliders for the selected area.\nMerge mode: resets the selected super-area's sliders.\nKey: R"},
+    "TAKE":  {"tip": "Record the current edge map as a Take (T)",
+              "help": "Saves the current edge map at full resolution as a new Take in the filmstrip. The first Take is T0; local mode, merge and colorize unlock after it.\nKey: T"},
+    "DONE":  {"tip": "Finish the edge map editor (D / Q)"},
+    "CLR":   {"tip": "Cycle the edge line colour (C)"},
+    "OVL":   {"tip": "Overlay the edges on the photo (O)"},
+
+    "SEAL -": {"tip": "Smaller gap seal for the selected area",
+               "help": "Local mode: the selected area is a flood fill of the edge map. SEAL bridges gaps in the edge lines so the fill does not leak out. Lower it if the fill stops short of where it should go."},
+    "SEAL +": {"tip": "Larger gap seal for the selected area",
+               "help": "Local mode: raise SEAL if the fill leaks through gaps in the edge lines into neighbouring areas."},
+    "CLR THIS PATCH": {"tip": "Delete the patch being edited"},
+    "CLR PTCH": {"tip": "Clear all patches and super-areas"},
+    "MERGE":    {"tip": "Group patches into super-areas (M)",
+                 "help": "Enters merge mode. Click a patch to start or edit a super-area; adjacent areas can be added to it and tuned together with one set of sliders. Right-click on a patch removes it from its super-area (or removes a patch that is not in one).\nKey: M"},
+    "EXIT MERGE": {"tip": "Leave merge mode (M)"},
+    "EXIT LOCAL": {"tip": "Keep this area's settings and leave local mode (L)",
+                   "help": "Commits the local slider values as a patch for the selected area, then returns to normal mode. Esc or a right-click on the edge map leaves local mode without keeping changes."},
+
+    "PRINT PREVIEW": {"tip": "Print preview of the selected Take",
+                      "help": "Opens the print preview for the Take selected in the filmstrip. Select a Take first."},
+    "PIN LABELS":    {"tip": "Place letter pins on the shapes"},
+    "DIFF":          {"tip": "Compare two Takes",
+                      "help": "With a Take selected as A (needs at least two Takes), press DIFF, then click Take B in the filmstrip. The result shows edges that A has and B does not. COMMIT DIFF adds it as a new Take."},
+    "click Take B":  {"tip": "Click Take B in the filmstrip, or click here to cancel"},
+    "COMMIT DIFF":   {"tip": "Add the A-minus-B difference as a new Take"},
+    "TOL -":         {"tip": "Lower the diff tolerance",
+                      "help": "Lines in A within TOL pixels of a line in B count as the same line and are left out of the diff."},
+    "TOL +":         {"tip": "Raise the diff tolerance",
+                      "help": "Raise it if nearly-coincident borders from the two Takes show up as noise in the diff."},
+    "EXPORT SHAPE":  {"tip": "Export shape outlines as points lists"},
+
+    "LIVE":     {"tip": "Back to the live edge map"},
+    "SEED":     {"tip": "Copy the selected Take's slider values into the live sliders"},
+    "COLORIZE": {"tip": "Colour areas of the selected Take"},
+    "TAKE THUMB":  {"help": "Click to preview this Take (sliders are not changed); click it again to return to live. While DIFF is waiting for Take B, a click picks it as B."},
+    "COLOR THUMB": {"help": "Click to preview this colour version of the selected Take; click again to hide it."}
+  },
+
+  "colorize": {
+    "H target":  {"tip": "Hue to paint the area (0-179)"},
+    "S target":  {"tip": "Saturation to paint the area (0-255)"},
+    "V scale %": {"tip": "Scale the area's brightness (100 = unchanged)"},
+    "RESET":  {"tip": "Restore the HSV sliders (R)"},
+    "APPLY":  {"tip": "Paint the selected area with these values (A)",
+               "help": "Click the edge map to select an area, adjust H, S and V, then APPLY. Right-click on the painted image undoes the last applied colour."},
+    "SEAL -": {"tip": "Smaller gap seal for the selection"},
+    "SEAL +": {"tip": "Larger gap seal: raise it if the selection leaks"},
+    "SAVE":   {"tip": "Save this colour version and close (S)"},
+    "CLR ALL": {"tip": "Remove every applied colour"}
+  },
+
+  "pins": {
+    "ASSIGN": {"tip": "When ON, clicking the image places the next letter",
+               "help": "Turn ON, then click the image to place a pin with the next free letter. With ASSIGN off, click a pin to select it and drag to move it. Del removes the selected pin if it was placed in this sitting; an older or imported pin is retired instead and can be restored from the retired letters."},
+    "POP":    {"tip": "Undo the last pin placed in this sitting"},
+    "CLEAR ALL":     {"tip": "Remove every pin (asks to confirm)"},
+    "CONFIRM CLEAR": {"tip": "Click again to really remove every pin"},
+    "TEXT":   {"tip": "White or black letter (selected pin, or new pins)"},
+    "FONT -": {"tip": "Smaller letter (selected pin, or new pins)"},
+    "FONT +": {"tip": "Larger letter (selected pin, or new pins)"},
+    "RETIRED PIN": {"tip": "Restore this retired letter at its last position"},
+    "IMPORT...":   {"tip": "Copy pins from another session in this folder"},
+    "SAVE EDGE":   {"tip": "Save the edge map with pins as a JPG"},
+    "SAVE COLOR":  {"tip": "Save the painting with pins as a JPG"},
+    "DONE":        {"tip": "Close pin labels (Esc)"},
+    "SESSION":     {"help": "Click to import this session's pins. If this painting already has pins you are asked to confirm the replacement."},
+    "<": {"tip": "Previous page of sessions"},
+    ">": {"tip": "Next page of sessions"},
+    "BROWSE...": {"tip": "Pick a session file from any folder"},
+    "CONFIRM REPLACE": {"tip": "Replace the pins here with the imported ones"},
+    "CANCEL": {"tip": "Back without importing"}
+  },
+
+  "preview": {
+    "Gray brightness": {"tip": "Brightness of the gray painting (50-200%)"},
+    "Shadow lift":     {"tip": "Lift the dark tones (gamma)"},
+    "Dark floor":      {"tip": "Darkest gray allowed; raise to print shadows lighter"},
+    "Line thickness":  {"tip": "Width of the printed border lines, px"},
+    "BORDER":  {"tip": "SAVE writes the border-line print"},
+    "GRAY":    {"tip": "SAVE writes the gray painting"},
+    "OVERLAY": {"tip": "Draw the border lines over the gray painting",
+                "help": "Shows the border lines on the gray painting. When the save target is GRAY the overlay is included in the saved file."},
+    "SAVE":    {"tip": "Save the chosen target as a JPG (S)"},
+    "CLOSE":   {"tip": "Close print preview (Esc)"}
+  },
+
+  "export": {
+    "REGION": {"tip": "For paintings: click inside an area to trace its outline (M)"},
+    "SKETCH": {"tip": "For pencil drawings: lines become chains you join into a ring (M)"},
+    "SEAL px":       {"tip": "Closes gaps in edge lines; raise it if the fill leaks"},
+    "SIMPLIFY x0.5": {"tip": "Outline tolerance in half pixels; higher = fewer vertices"},
+    "DARKNESS":  {"tip": "How dark a line must be to count"},
+    "EPS /1000": {"tip": "Chain simplification, thousandths of the perimeter; higher = fewer vertices"},
+    "MINPX":     {"tip": "Drop specks smaller than this many pixels"},
+    "MIN CHAIN": {"tip": "Drop chains shorter than this"},
+    "PRUNE":     {"tip": "Trim short side spurs from the thinned lines"},
+    "REGEN":  {"tip": "Rebuild the proposals from the sliders (R); discards manual edits"},
+    "EXPORT": {"tip": "Write each closed outline as a points list (E)",
+               "help": "Writes one points file per closed outline, named after the pin letter inside it when there is one."},
+    "CLOSE":  {"tip": "Close shape export (Esc)"}
+  }
+}

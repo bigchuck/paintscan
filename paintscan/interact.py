@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -9,6 +10,107 @@ import numpy as np
 
 from utils import compute_lab_edges
 import points
+import cvview
+import layout
+
+_lay = layout.get     # every screen dimension comes from layout.py / config.json
+
+cvview.TIP_DELAY_S = _lay("view", "tip_delay_ms") / 1000.0
+cvview.TIP_FONT    = _lay("view", "tip_font")
+cvview.TIP_WRAP    = _lay("view", "tip_wrap")
+
+
+def _save_view_mode(mode: str) -> None:
+    cfg = points.load_config()
+    cfg["view_mode"] = mode
+    points.save_config(cfg)
+
+
+# FIT / SCROLL is one setting for every window, remembered in config.json.
+# The Lab editor is the main window (role MAIN): dialogs open at its scale and
+# position, or where they were last left if it has not changed since.  Window
+# geometry is kept for the run only, never in config.json.
+cvview.set_mode_store(points.load_config().get("view_mode"), _save_view_mode)
+
+
+# ===========================================================================
+# Control help  (hover tooltips, right-click help popups)
+# ===========================================================================
+# Text lives in help.json beside this module: {section: {key: {"tip", "help"}}}
+# with a "common" section as fallback.  Drawing a control records its
+# rectangle against the panel array it was drawn on; _compose() offsets those
+# rectangles into frame coordinates for cvview.View.show().
+
+HELP_PATH = Path(__file__).resolve().parent / "help.json"
+_HELP_TEXT: dict = {}
+
+
+def _load_help() -> None:
+    global _HELP_TEXT
+    try:
+        with open(HELP_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        _HELP_TEXT = data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        _HELP_TEXT = {}
+    except Exception as exc:
+        print(f"[WARN] Could not read {HELP_PATH}: {exc!r}")
+        _HELP_TEXT = {}
+
+
+def _help_text(section, key: str):
+    sec = _HELP_TEXT.get(section or "", {})
+    return sec.get(key) or _HELP_TEXT.get("common", {}).get(key)
+
+
+_load_help()
+cvview.set_help_provider(_help_text)
+
+_HELP_PANELS: dict = {}   # id(panel) -> (panel, [(x0, y0, x1, y1, key, label), ...])
+_HELP_LIVE:   dict = {}   # window -> ids of the panels in its latest frame
+
+
+def _help_key(label: str) -> str:
+    """Stable help key for a control label: drops mode marks, values and notes."""
+    k = label.replace("\u24db", "").replace("\u24dc", "")
+    return k.split(":")[0].split(" (")[0].strip()
+
+
+def _help_add(panel: np.ndarray, key: str, x0: int, y0: int, x1: int, y1: int,
+              label: Optional[str] = None) -> None:
+    ent = _HELP_PANELS.get(id(panel))
+    if ent is None or ent[0] is not panel:
+        ent = (panel, [])
+        _HELP_PANELS[id(panel)] = ent
+    ent[1].append((x0, y0, x1, y1, key, label if label is not None else key))
+
+
+def _compose(window: str, rows: list) -> tuple[np.ndarray, list]:
+    """Stack rows of panels into one frame (each row padded to its tallest
+    panel) and return it with the help rectangles in frame coordinates."""
+    built, regions, used, y = [], [], set(), 0
+    for row in rows:
+        h, x, parts = max(p.shape[0] for p in row), 0, []
+        for p in row:
+            ent = _HELP_PANELS.get(id(p))
+            if ent is not None and ent[0] is p:
+                used.add(id(p))
+                regions += [(a + x, b + y, c + x, d + y, k, l) for a, b, c, d, k, l in ent[1]]
+            parts.append(_pad_to_height(p, h))
+            x += p.shape[1]
+        built.append(np.hstack(parts) if len(parts) > 1 else parts[0])
+        y += h
+    width = max(r.shape[1] for r in built)
+    built = [r if r.shape[1] == width else
+             np.hstack([r, np.full((r.shape[0], width - r.shape[1], 3), 28, dtype=np.uint8)])
+             for r in built]
+    frame = np.vstack(built) if len(built) > 1 else built[0]
+    # Forget panels no open window still shows (the registry holds them alive)
+    _HELP_LIVE[window] = used
+    live = set().union(*_HELP_LIVE.values())
+    for k in [k for k in _HELP_PANELS if k not in live]:
+        del _HELP_PANELS[k]
+    return frame, regions
 
 
 # ===========================================================================
@@ -85,13 +187,14 @@ def edit_quad(image: np.ndarray, initial_corners: np.ndarray) -> np.ndarray | No
         corners=initial_corners.astype(np.float32).copy(),
         original_corners=initial_corners.astype(np.float32).copy(),
     )
-    cv2.namedWindow(WINDOW_NAME, cv2.WINDOW_NORMAL)
-    cv2.setMouseCallback(WINDOW_NAME, _mouse_callback, state)
+    view = cvview.View(WINDOW_NAME, _mouse_callback, state)
     try:
         while True:
             frame = draw_editor_frame(state.image, state.corners)
-            cv2.imshow(WINDOW_NAME, frame)
+            view.show(frame)
             key = cv2.waitKey(20) & 0xFF
+            if view.handle_key(key):
+                continue
             if key in (ord("a"), ord("A")):
                 state.accepted = True
                 break
@@ -117,29 +220,29 @@ def edit_quad(image: np.ndarray, initial_corners: np.ndarray) -> np.ndarray | No
 _EDGEMAP_WINDOW = "paintscan - edge map  (T=take  R=reset  Esc=done/exit-local)"
 
 # --- Layout constants -------------------------------------------------------
-_CTRL_W  = 300   # Lab control column
-_CTRL2_W = 240   # info / Take-detail column
-_BORDER  = 10
+_CTRL_W  = _lay("edgemap", "ctrl_w")   # Lab control column
+_CTRL2_W = _lay("edgemap", "info_w")   # info / Take-detail column
+_BORDER  = _lay("edgemap", "border")
 
-_CTRL_TOP  = 38
-_BAND_H    = 85
-_TRACK_X0  = 28
-_TRACK_X1  = 272
-_HANDLE_R  = 9
+_CTRL_TOP  = _lay("edgemap", "ctrl_top")
+_BAND_H    = _lay("edgemap", "band_h")
+_TRACK_X0  = _lay("edgemap", "track_x0")
+_TRACK_X1  = _lay("edgemap", "track_x1")
+_HANDLE_R  = _lay("edgemap", "handle_r")
 
-_BTN_W, _BTN_H = 72, 34
+_BTN_W, _BTN_H = _lay("edgemap", "btn_w"), _lay("edgemap", "btn_h")
 _BTN_CY        = _CTRL_TOP + 6 * _BAND_H + 35   # 583
-_BTN_RESET_CX  = 50
-_BTN_TAKE_CX   = 150
-_BTN_DONE_CX   = 250
+_BTN_RESET_CX  = _lay("edgemap", "btn_reset_cx")
+_BTN_TAKE_CX   = _lay("edgemap", "btn_take_cx")
+_BTN_DONE_CX   = _lay("edgemap", "btn_done_cx")
 
 _TAKE_COUNT_Y  = _BTN_CY + _BTN_H // 2 + 18     # 618
 
-_OC_BTN_W   = 116
-_OC_BTN_H   = 28
-_OC_BTN_CY  = 678
-_BTN_OVL_CX = 75
-_BTN_CLR_CX = 220
+_OC_BTN_W   = _lay("edgemap", "oc_btn_w")
+_OC_BTN_H   = _lay("edgemap", "oc_btn_h")
+_OC_BTN_CY  = _lay("edgemap", "oc_btn_cy")
+_BTN_OVL_CX = _lay("edgemap", "btn_ovl_cx")
+_BTN_CLR_CX = _lay("edgemap", "btn_clr_cx")
 
 # Amber accent for local mode (BGR)
 _AMBER: tuple = (0, 165, 255)
@@ -148,110 +251,125 @@ _AMBER: tuple = (0, 165, 255)
 _MERGE_GREEN: tuple = (0, 180, 60)
 
 # SEAL row (local mode only) — gap-close control sits below OVL/CLR
-_SEAL_ROW_Y    = 714
-_SEAL_MINUS_CX = 60
-_SEAL_PLUS_CX  = 240
-_SEAL_PBTN_W   = 38
-_SEAL_PBTN_H   = 24
+_SEAL_ROW_Y    = _lay("edgemap", "seal_row_y")
+_SEAL_MINUS_CX = _lay("edgemap", "seal_minus_cx")
+_SEAL_PLUS_CX  = _lay("edgemap", "seal_plus_cx")
+_SEAL_PBTN_W   = _lay("edgemap", "seal_btn_w")
+_SEAL_PBTN_H   = _lay("edgemap", "seal_btn_h")
 _SEAL_MIN      = 0
 _SEAL_MAX      = 20
 _SEAL_DEFAULT  = 4    # bridges gaps up to ~8 px wide; raise for loose edge maps
 
 # Merge button row — sits below the SEAL row
-_MERGE_BTN_CY  = 750
+_MERGE_BTN_CY  = _lay("edgemap", "merge_btn_cy")
+_MERGE_BTN_W   = _lay("edgemap", "merge_btn_w")        # MERGE
+_EXIT_MERGE_W  = _lay("edgemap", "exit_merge_btn_w")   # EXIT MERGE
+_PATCH_BTN_W   = _lay("edgemap", "patch_btn_w")        # CLR THIS PATCH
+_CLR_PTCH_W    = _lay("edgemap", "clr_ptch_btn_w")     # CLR PTCH
 _MERGE_ADJ_PX  = 15   # dilation px for adjacency check — generous to handle thick Canny edges
 
 # Print Preview button — sits below the merge row, global mode only
-_BTN_PRINT_W   = 200
-_BTN_PRINT_H   = 26
-_BTN_PRINT_CY  = 784
+_BTN_PRINT_W   = _lay("edgemap", "print_btn_w")
+_BTN_PRINT_H   = _lay("edgemap", "print_btn_h")
+_BTN_PRINT_CY  = _lay("edgemap", "print_btn_cy")
 _BTN_PRINT_CX  = _CTRL_W // 2   # 150
 
-_BTN_PIN_W     = 200
-_BTN_PIN_H     = 26
-_BTN_PIN_CY    = 820
+_BTN_PIN_W     = _lay("edgemap", "pin_btn_w")
+_BTN_PIN_H     = _lay("edgemap", "pin_btn_h")
+_BTN_PIN_CY    = _lay("edgemap", "pin_btn_cy")
 _BTN_PIN_CX    = _CTRL_W // 2   # 150
 
 # Info-column buttons (global mode) — relocated OVL / CLR / PRINT PREVIEW / PIN
 _INFO_CX_LOCAL = _CTRL2_W // 2            # 120 — draw coord inside the info panel
 _INFO_CX_HIT   = _CTRL_W + _CTRL2_W // 2  # 420 — global coord for hit-testing
-_INFO_BTN_W    = 150   # OVL / CLR width
-_INFO_BTN_W2   = 200   # PRINT PREVIEW / PIN LABELS width
-_INFO_OVL_CY   = 185
-_INFO_CLR_CY   = 229
-_INFO_PP_CY    = 273
-_INFO_PIN_CY   = 317
+_INFO_BTN_W    = _lay("edgemap", "info_btn_w")   # OVL / CLR width
+_INFO_BTN_W2   = _lay("edgemap", "info_btn_w2")   # PRINT PREVIEW / PIN LABELS width
+_INFO_OVL_CY   = _lay("edgemap", "info_ovl_cy")
+_INFO_CLR_CY   = _lay("edgemap", "info_clr_cy")
+_INFO_PP_CY    = _lay("edgemap", "info_pp_cy")
+_INFO_PIN_CY   = _lay("edgemap", "info_pin_cy")
 
 # --- Take subtraction (DIFF) --------------------------------------------
-_INFO_DIFF_CY             = 361
-_INFO_DIFF_TOL_CY         = 399
-_INFO_DIFF_TOL_BTN_W      = 36
-_INFO_DIFF_TOL_BTN_H      = 24
-_INFO_DIFF_MINUS_CX_LOCAL = _INFO_CX_LOCAL - 40
-_INFO_DIFF_PLUS_CX_LOCAL  = _INFO_CX_LOCAL + 40
-_INFO_DIFF_MINUS_CX_HIT   = _INFO_CX_HIT - 40
-_INFO_DIFF_PLUS_CX_HIT    = _INFO_CX_HIT + 40
+_INFO_DIFF_CY             = _lay("edgemap", "info_diff_cy")
+_INFO_DIFF_TOL_CY         = _lay("edgemap", "info_tol_cy")
+_INFO_DIFF_TOL_BTN_W      = _lay("edgemap", "info_tol_btn_w")
+_INFO_DIFF_TOL_DX         = _lay("edgemap", "info_tol_dx")
+_INFO_DIFF_TOL_BTN_H      = _lay("edgemap", "info_tol_btn_h")
+_INFO_DIFF_MINUS_CX_LOCAL = _INFO_CX_LOCAL - _INFO_DIFF_TOL_DX
+_INFO_DIFF_PLUS_CX_LOCAL  = _INFO_CX_LOCAL + _INFO_DIFF_TOL_DX
+_INFO_DIFF_MINUS_CX_HIT   = _INFO_CX_HIT - _INFO_DIFF_TOL_DX
+_INFO_DIFF_PLUS_CX_HIT    = _INFO_CX_HIT + _INFO_DIFF_TOL_DX
 _DIFF_TOL_MIN, _DIFF_TOL_MAX, _DIFF_TOL_DEFAULT = 0, 10, 3
 
 # --- Shape export --------------------------------------------------------
-_INFO_EXPORT_CY = 443
+_INFO_EXPORT_CY = _lay("edgemap", "info_export_cy")
 
-_TOTAL_H = 772   # was 858; lowest Lab element is now the MERGE row (~767)
+_TOTAL_H = _lay("edgemap", "total_h")   # was 858; lowest Lab element is now the MERGE row (~767)
 
 _PIN_WINDOW          = "paintscan - pin labels  (Esc=done)"
-_PIN_CTRL_W          = 300
-_PIN_CTRL_H          = 720
+_PIN_CTRL_W          = _lay("pins", "ctrl_w")
+_PIN_CTRL_H          = _lay("pins", "ctrl_h")
 _PIN_FONT_STEPS      = [0.4, 0.5, 0.6, 0.8, 1.0, 1.2, 1.5]
 _PIN_FONT_DEFAULT_IDX = 2    # 0.6
-_PIN_BTN_W           = 180
-_PIN_BTN_H           = 30
+_PIN_BTN_W           = _lay("pins", "btn_w")
+_PIN_BTN_H           = _lay("pins", "btn_h")
 
 # Pin control panel row centres (y)
-_PIN_Y_ASSIGN   = 95
-_PIN_Y_POP      = 150
-_PIN_Y_CLEAR    = 198
-_PIN_Y_TEXT     = 262
-_PIN_Y_FONT     = 338
-_PIN_Y_RET_LBL  = 392
-_PIN_Y_RET_ROW0 = 414          # first row of retired-letter buttons
-_PIN_RET_BTN_W  = 34
-_PIN_RET_BTN_H  = 22
-_PIN_RET_STEP_X = 38
-_PIN_RET_STEP_Y = 28
-_PIN_RET_PER_ROW = 7
-_PIN_RET_ROWS   = 2
-_PIN_Y_IMPORT   = 504
-_PIN_Y_SAVE_E   = 568
-_PIN_Y_SAVE_C   = 612
-_PIN_Y_DONE     = 680
+_PIN_Y_ASSIGN   = _lay("pins", "y_assign")
+_PIN_Y_POP      = _lay("pins", "y_pop")
+_PIN_Y_CLEAR    = _lay("pins", "y_clear")
+_PIN_Y_TEXT     = _lay("pins", "y_text")
+_PIN_Y_FONT     = _lay("pins", "y_font")
+_PIN_Y_RET_LBL  = _lay("pins", "y_ret_lbl")
+_PIN_Y_RET_ROW0 = _lay("pins", "y_ret_row0")          # first row of retired-letter buttons
+_PIN_RET_BTN_W  = _lay("pins", "ret_btn_w")
+_PIN_RET_BTN_H  = _lay("pins", "ret_btn_h")
+_PIN_RET_STEP_X = _lay("pins", "ret_step_x")
+_PIN_RET_STEP_Y = _lay("pins", "ret_step_y")
+_PIN_RET_PER_ROW = _lay("pins", "ret_per_row")
+_PIN_RET_ROWS   = _lay("pins", "ret_rows")
+_PIN_Y_IMPORT   = _lay("pins", "y_import")
+_PIN_Y_SAVE_E   = _lay("pins", "y_save_e")
+_PIN_Y_SAVE_C   = _lay("pins", "y_save_c")
+_PIN_Y_DONE     = _lay("pins", "y_done")
 
 # Import picker layout
-_PIN_PICK_Y0    = 80           # centre of first session row
-_PIN_PICK_STEP  = 52
-_PIN_PICK_ROWS  = 9
-_PIN_PICK_W     = 270
-_PIN_PICK_H     = 44
+_PIN_PICK_Y0    = _lay("pins", "pick_y0")           # centre of first session row
+_PIN_PICK_STEP  = _lay("pins", "pick_step")
+_PIN_PICK_ROWS  = _lay("pins", "pick_rows")
+_PIN_PICK_W     = _lay("pins", "pick_w")
+_PIN_PICK_H     = _lay("pins", "pick_h")
 
-_PIN_Y_BROWSE   = 636          # import picker: BROWSE... button
+_PIN_Y_BROWSE   = _lay("pins", "y_browse")
+_PIN_FONT_DX    = _lay("pins", "font_dx")      # font -/+ distance from centre
+_PIN_FONT_BTN_W = _lay("pins", "font_btn_w")
+_PIN_FONT_BTN_H = _lay("pins", "font_btn_h")
+_PIN_PAGE_Y     = _lay("pins", "page_y")       # session page < > buttons
+_PIN_PAGE_DX    = _lay("pins", "page_dx")
+_PIN_PAGE_BTN_W = _lay("pins", "page_btn_w")
+_PIN_PAGE_BTN_H = _lay("pins", "page_btn_h")
+_PIN_Y_CONFIRM  = _lay("pins", "y_confirm")    # CONFIRM REPLACE
+_PIN_Y_CANCEL   = _lay("pins", "y_cancel")          # import picker: BROWSE... button
 _PIN_HILITE     = (0, 220, 255)   # on-screen selection box (BGR)
 _pin_last_browse_dir: Optional[Path] = None   # remembered across pin windows
 _KEY_DELETE     = (0x2E0000, 0xFFFF)   # waitKeyEx codes: Windows / GTK
 _KEY_BACKSPACE  = 8
 
 # --- Filmstrip: two rows (Takes top, Color versions bottom) -----------------
-_FILM_ROW_H   = 108   # height of each row
-_FILM_H       = 216   # total strip height (two rows)
-_FILM_SLOT_W  =  82
-_FILM_THUMB_H =  76
-_FILM_THUMB_W =  74
-_FILM_START_X =   4
-_FILM_BTN_W   =  64
-_FILM_BTN_H   =  32
+_FILM_ROW_H   = _lay("filmstrip", "row_h")   # height of each row
+_FILM_H       = _lay("filmstrip", "h")   # total strip height (two rows)
+_FILM_SLOT_W  =  _lay("filmstrip", "slot_w")
+_FILM_THUMB_H =  _lay("filmstrip", "thumb_h")
+_FILM_THUMB_W =  _lay("filmstrip", "thumb_w")
+_FILM_START_X =   _lay("filmstrip", "start_x")
+_FILM_BTN_W   =  _lay("filmstrip", "btn_w")
+_FILM_BTN_H   =  _lay("filmstrip", "btn_h")
 _FILM_BTN_CY  = _FILM_ROW_H // 2          # Take row button centre
 _FILM_CLR_CY  = _FILM_ROW_H + _FILM_ROW_H // 2  # color row button centre
-_FILM_LIVE_R  =  42
-_FILM_SEED_R  = 116
-_FILM_CLR_R   =  90   # COLORIZE button cx from right in color row
+_FILM_LIVE_R  =  _lay("filmstrip", "live_r")
+_FILM_SEED_R  = _lay("filmstrip", "seed_r")
+_FILM_CLR_R   =  _lay("filmstrip", "clr_r")   # COLORIZE button cx from right in color row
+_FILM_CLR_BTN_W = _lay("filmstrip", "clr_btn_w")
 
 # Rose accent for colorize
 _ROSE: tuple = (130, 90, 220)
@@ -263,11 +381,12 @@ _CLR_SLIDER_DEFS: list[tuple] = [
     ("S target",   0, 255, 128, ( 60, 200,  60)),
     ("V scale %",  0, 200, 100, (200, 200,  60)),
 ]
-_CLR_CTRL_TOP   = 38
-_CLR_BAND_H     = 110
+_CLR_CTRL_TOP   = _lay("colorize", "ctrl_top")
+_CLR_BAND_H     = _lay("colorize", "band_h")
 _CLR_BTN_CY     = _CLR_CTRL_TOP + 3 * _CLR_BAND_H + 48
-_CLR_RESET_CX   = 75
-_CLR_APPLY_CX   = 225
+_CLR_RESET_CX   = _lay("colorize", "reset_cx")
+_CLR_APPLY_CX   = _lay("colorize", "apply_cx")
+_CLR_WIDE_BTN_W = _lay("colorize", "wide_btn_w")   # SAVE / CLR ALL
 _CLR_SEAL_ROW_Y = _CLR_BTN_CY + 50
 _CLR_SAVE_CY    = _CLR_SEAL_ROW_Y + 50
 _CLR_CLR_CY     = _CLR_SAVE_CY + 44
@@ -545,6 +664,7 @@ def _draw_ctrl_panel(
             cv2.line(panel, (10, sep_y), (_CTRL_W - 10, sep_y), (60, 60, 60), 1)
         cv2.putText(panel, sl.label, (_TRACK_X0, label_y),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.52, sl.color, 1, cv2.LINE_AA)
+        _help_add(panel, _help_key(sl.label), 10, label_y - 16, _CTRL_W - 10, value_y + 6, sl.label)
         cv2.line(panel, (_TRACK_X0, ty), (_TRACK_X1, ty), (90, 90, 90), 2)
         for tx in (_TRACK_X0, _TRACK_X1):
             cv2.line(panel, (tx, ty - 5), (tx, ty + 5), (70, 70, 70), 1)
@@ -574,12 +694,12 @@ def _draw_ctrl_panel(
     if local_mode:
         if local_patch_idx is not None:
             _draw_button(panel, "CLR THIS PATCH", _CTRL_W // 2, _SEAL_ROW_Y,
-                         (40, 40, 120), 160, _SEAL_PBTN_H)
+                         (40, 40, 120), _PATCH_BTN_W, _SEAL_PBTN_H)
         else:
             _draw_button(panel, "-", _SEAL_MINUS_CX, _SEAL_ROW_Y,
-                         (60, 60, 80), _SEAL_PBTN_W, _SEAL_PBTN_H)
+                         (60, 60, 80), _SEAL_PBTN_W, _SEAL_PBTN_H, help_key="SEAL -")
             _draw_button(panel, "+", _SEAL_PLUS_CX, _SEAL_ROW_Y,
-                         (60, 60, 80), _SEAL_PBTN_W, _SEAL_PBTN_H)
+                         (60, 60, 80), _SEAL_PBTN_W, _SEAL_PBTN_H, help_key="SEAL +")
             seal_text = f"SEAL: {local_seal}"
             (tw, _), _ = cv2.getTextSize(seal_text, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
             cv2.putText(panel, seal_text,
@@ -587,7 +707,7 @@ def _draw_ctrl_panel(
                         cv2.FONT_HERSHEY_SIMPLEX, 0.48, _AMBER, 1, cv2.LINE_AA)
     elif patch_count > 0:
         _draw_button(panel, "CLR PTCH", _CTRL_W // 2, _SEAL_ROW_Y,
-                     (60, 40, 40), 100, _SEAL_PBTN_H)
+                     (60, 40, 40), _CLR_PTCH_W, _SEAL_PBTN_H)
     elif not has_take_zero:
         hint = "Press TAKE to unlock local mode"
         (tw, _), _ = cv2.getTextSize(hint, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
@@ -602,10 +722,10 @@ def _draw_ctrl_panel(
     # MERGE / EXIT MERGE row
     if merge_mode:
         _draw_button(panel, "EXIT MERGE", _CTRL_W // 2, _MERGE_BTN_CY,
-                     (0, 100, 20), 160, _BTN_H)
+                     (0, 100, 20), _EXIT_MERGE_W, _BTN_H)
     elif patch_count >= 1 and has_take_zero:
         _draw_button(panel, "MERGE", _CTRL_W // 2, _MERGE_BTN_CY,
-                     _MERGE_GREEN, 100, _BTN_H)
+                     _MERGE_GREEN, _MERGE_BTN_W, _BTN_H)
     else:
         hint2 = "Make patches to enable merge" if has_take_zero else "Press TAKE to unlock merge"
         col2  = (55, 55, 55) if has_take_zero else (70, 50, 50)
@@ -618,9 +738,10 @@ def _draw_ctrl_panel(
     return panel
 
 
-def _draw_button(panel, label, cx, cy, color, btn_w=_BTN_W, btn_h=_BTN_H):
+def _draw_button(panel, label, cx, cy, color, btn_w=_BTN_W, btn_h=_BTN_H, help_key=None):
     x0, y0 = cx - btn_w // 2, cy - btn_h // 2
     x1, y1 = cx + btn_w // 2, cy + btn_h // 2
+    _help_add(panel, help_key or _help_key(label), x0, y0, x1 + 1, y1 + 1, label)
     cv2.rectangle(panel, (x0, y0), (x1, y1), color, -1)
     cv2.rectangle(panel, (x0, y0), (x1, y1), (200, 200, 200), 1)
     (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
@@ -743,7 +864,7 @@ def _compute_panel_size(image: np.ndarray) -> tuple[int, int]:
     """Return the (width, height) each display panel image should be rendered at."""
     ih, iw     = image.shape[:2]
     sw, sh     = _get_screen_size()
-    os_chrome  = 72
+    os_chrome  = _lay("screen", "os_chrome_h")
 
     avail_w = (sw - _CTRL_W - _CTRL2_W - _BORDER * 8) // 2
     avail_h = sh - _FILM_H - _BORDER * 4 - os_chrome
@@ -758,7 +879,7 @@ def _compute_panel_size_colorize(image: np.ndarray) -> tuple[int, int]:
     """Panel size for the 3-column colorize window (ctrl + edge + painted). No filmstrip."""
     ih, iw    = image.shape[:2]
     sw, sh    = _get_screen_size()
-    os_chrome = 72
+    os_chrome = _lay("screen", "os_chrome_h")
     avail_w   = (sw - _CTRL_W - _BORDER * 6) // 2
     avail_h   = sh - _BORDER * 4 - os_chrome
     scale     = min(avail_w / max(iw, 1), avail_h / max(ih, 1))
@@ -769,7 +890,11 @@ def _pad_to_height(img: np.ndarray, h: int) -> np.ndarray:
     dh = h - img.shape[0]
     if dh <= 0:
         return img
-    return np.vstack([img, np.full((dh, img.shape[1], 3), 28, dtype=np.uint8)])
+    out = np.vstack([img, np.full((dh, img.shape[1], 3), 28, dtype=np.uint8)])
+    ent = _HELP_PANELS.get(id(img))
+    if ent is not None and ent[0] is img:     # padding below keeps coordinates
+        _HELP_PANELS[id(out)] = (out, list(ent[1]))
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -1410,9 +1535,9 @@ def _draw_info_panel(state: "_EdgemapState", panel_h: int) -> np.ndarray:
             _draw_button(P, diff_lbl, _INFO_CX_LOCAL, _INFO_DIFF_CY,
                          diff_col, _INFO_BTN_W2, _OC_BTN_H)
             _draw_button(P, "-", _INFO_DIFF_MINUS_CX_LOCAL, _INFO_DIFF_TOL_CY,
-                         (60, 60, 80), _INFO_DIFF_TOL_BTN_W, _INFO_DIFF_TOL_BTN_H)
+                         (60, 60, 80), _INFO_DIFF_TOL_BTN_W, _INFO_DIFF_TOL_BTN_H, help_key="TOL -")
             _draw_button(P, "+", _INFO_DIFF_PLUS_CX_LOCAL, _INFO_DIFF_TOL_CY,
-                         (60, 60, 80), _INFO_DIFF_TOL_BTN_W, _INFO_DIFF_TOL_BTN_H)
+                         (60, 60, 80), _INFO_DIFF_TOL_BTN_W, _INFO_DIFF_TOL_BTN_H, help_key="TOL +")
             tol_text = f"TOL: {state.diff_tol}"
             (tw, _), _ = cv2.getTextSize(tol_text, cv2.FONT_HERSHEY_SIMPLEX, 0.44, 1)
             cv2.putText(P, tol_text, (_INFO_CX_LOCAL - tw // 2, _INFO_DIFF_TOL_CY + 5),
@@ -1503,6 +1628,14 @@ def _make_filmstrip_panel(state: "_EdgemapState", total_w: int) -> np.ndarray:
         src = entry.thumbnail[:_FILM_THUMB_H, :_FILM_THUMB_W]
         roi[:] = (src.astype(np.float32)*0.35).astype(np.uint8) if dimmed else src
         lbl2 = "T0" if entry.index==0 else f"T{entry.index}"
+        if entry.diff_of is not None:
+            tip2 = f"{lbl2}: diff of T{entry.diff_of['a']} and T{entry.diff_of['b']}"
+        elif entry.seeded_from is not None:
+            tip2 = f"{lbl2}: seeded from T{entry.seeded_from}"
+        else:
+            tip2 = lbl2
+        _help_add(panel, "TAKE THUMB", tx - 2, ty0 - 2, tx + _FILM_THUMB_W + 2,
+                  ty0 + _FILM_THUMB_H + 14, tip2)
         lc   = _AMBER if sel else ((60,60,60) if dimmed else (130,130,130))
         (lw,_),_ = cv2.getTextSize(lbl2, cv2.FONT_HERSHEY_SIMPLEX, 0.38, 1)
         cv2.putText(panel, lbl2, (tx+(_FILM_THUMB_W-lw)//2, ty0+_FILM_THUMB_H+12),
@@ -1544,6 +1677,8 @@ def _make_filmstrip_panel(state: "_EdgemapState", total_w: int) -> np.ndarray:
                             cv2.FONT_HERSHEY_SIMPLEX, 0.38, (80,80,80), 1, cv2.LINE_AA); break
             vid = cv_rec.get("version_id", j)
             cv_sel = (state.preview_color_ver_id == vid)
+            _help_add(panel, "COLOR THUMB", tx2 - 2, ty1 - 2, tx2 + _FILM_THUMB_W + 2,
+                      ty1 + _FILM_THUMB_H + 14, f"C{vid}")
             cv2.rectangle(panel,(tx2-2,ty1-2),(tx2+_FILM_THUMB_W+1,ty1+_FILM_THUMB_H+1),
                           _ROSE if cv_sel else (60,40,60), 2 if cv_sel else 1)
             thumb = cv_rec.get("thumbnail")
@@ -1561,7 +1696,7 @@ def _make_filmstrip_panel(state: "_EdgemapState", total_w: int) -> np.ndarray:
         # COLORIZE button
         clr_cx = total_w - _FILM_CLR_R
         clr_col = _ROSE if state.has_take_zero else (60,40,60)
-        _draw_button(panel, "COLORIZE", clr_cx, _FILM_CLR_CY, clr_col, 88, _FILM_BTN_H)
+        _draw_button(panel, "COLORIZE", clr_cx, _FILM_CLR_CY, clr_col, _FILM_CLR_BTN_W, _FILM_BTN_H)
     else:
         hint3 = "Select a Take to colorize"
         (hw,_),_ = cv2.getTextSize(hint3, cv2.FONT_HERSHEY_SIMPLEX, 0.38, 1)
@@ -1702,7 +1837,7 @@ def _handle_filmstrip_click(state: "_EdgemapState", x: int, raw_y: int) -> None:
     # COLORIZE button
     if state.window_w > 0:
         clr_cx = state.window_w - _FILM_CLR_R
-        if _hit_button(x, fy_bot, clr_cx, _FILM_BTN_CY, 88, _FILM_BTN_H):
+        if _hit_button(x, fy_bot, clr_cx, _FILM_BTN_CY, _FILM_CLR_BTN_W, _FILM_BTN_H):
             state.colorize_take_idx = state.preview_take_idx
             state.done = True
             return
@@ -1776,7 +1911,7 @@ def _edgemap_mouse(event: int, x: int, y: int, flags: int, param) -> None:
                 elif _hit_button(x, y, _BTN_CLR_CX, _OC_BTN_CY, _OC_BTN_W, _OC_BTN_H):
                     state.color_idx   = (state.color_idx + 1) % len(_EDGE_COLORS)
                     state.merge_dirty = True
-                elif _hit_button(x, y, _CTRL_W // 2, _MERGE_BTN_CY, 160, _BTN_H):
+                elif _hit_button(x, y, _CTRL_W // 2, _MERGE_BTN_CY, _EXIT_MERGE_W, _BTN_H):
                     if state.merge_active_sa_id is not None:
                         _exit_sa_edit(state)
                     state.merge_mode       = False
@@ -1808,7 +1943,7 @@ def _edgemap_mouse(event: int, x: int, y: int, flags: int, param) -> None:
                     if state.local_patch_idx is None:
                         state.local_seal = min(_SEAL_MAX, state.local_seal + 1)
                         _rerun_flood_fill(state)
-                elif _hit_button(x, y, _CTRL_W // 2, _SEAL_ROW_Y, 160, _SEAL_PBTN_H):
+                elif _hit_button(x, y, _CTRL_W // 2, _SEAL_ROW_Y, _PATCH_BTN_W, _SEAL_PBTN_H):
                     if state.local_patch_idx is not None:
                         del state.patches[state.local_patch_idx]
                         _exit_local_mode(state)
@@ -1832,11 +1967,11 @@ def _edgemap_mouse(event: int, x: int, y: int, flags: int, param) -> None:
                 elif _hit_button(x, y, _BTN_DONE_CX, _BTN_CY):
                     state.done = True
                 elif (state.patches and
-                      _hit_button(x, y, _CTRL_W // 2, _SEAL_ROW_Y, 100, _SEAL_PBTN_H)):
+                      _hit_button(x, y, _CTRL_W // 2, _SEAL_ROW_Y, _CLR_PTCH_W, _SEAL_PBTN_H)):
                     state.patches.clear()
                     state.super_areas.clear()
                     state.edges_dirty = True
-                elif (_hit_button(x, y, _CTRL_W // 2, _MERGE_BTN_CY, 100, _BTN_H)
+                elif (_hit_button(x, y, _CTRL_W // 2, _MERGE_BTN_CY, _MERGE_BTN_W, _BTN_H)
                       and len(state.patches) >= 1):
                     state.merge_mode  = True
                     state.merge_dirty = True
@@ -2122,6 +2257,7 @@ def _draw_clr_ctrl(cs: _ColorizeState) -> np.ndarray:
                      (W-10, _CLR_CTRL_TOP + i*_CLR_BAND_H - 6), (60, 60, 60), 1)
         cv2.putText(panel, sl.label, (_TRACK_X0, ty-26),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.52, sl.color, 1, cv2.LINE_AA)
+        _help_add(panel, sl.label, 10, ty - 42, W - 10, ty + 30)
         cv2.line(panel, (_TRACK_X0, ty), (_TRACK_X1, ty), (90, 90, 90), 2)
         for tx2 in (_TRACK_X0, _TRACK_X1):
             cv2.line(panel, (tx2, ty-5), (tx2, ty+5), (70, 70, 70), 1)
@@ -2147,16 +2283,16 @@ def _draw_clr_ctrl(cs: _ColorizeState) -> np.ndarray:
 
     _draw_button(panel, "RESET", _CLR_RESET_CX, _CLR_BTN_CY, (90, 90, 30))
     _draw_button(panel, "APPLY", _CLR_APPLY_CX, _CLR_BTN_CY, (35, 130, 35))
-    _draw_button(panel, "-", _SEAL_MINUS_CX, _CLR_SEAL_ROW_Y, (60,60,80), _SEAL_PBTN_W, _SEAL_PBTN_H)
-    _draw_button(panel, "+", _SEAL_PLUS_CX,  _CLR_SEAL_ROW_Y, (60,60,80), _SEAL_PBTN_W, _SEAL_PBTN_H)
+    _draw_button(panel, "-", _SEAL_MINUS_CX, _CLR_SEAL_ROW_Y, (60,60,80), _SEAL_PBTN_W, _SEAL_PBTN_H, help_key="SEAL -")
+    _draw_button(panel, "+", _SEAL_PLUS_CX,  _CLR_SEAL_ROW_Y, (60,60,80), _SEAL_PBTN_W, _SEAL_PBTN_H, help_key="SEAL +")
     st = f"SEAL: {cs.local_seal}"
     (tw, _), _ = cv2.getTextSize(st, cv2.FONT_HERSHEY_SIMPLEX, 0.46, 1)
     cv2.putText(panel, st, (W//2-tw//2, _CLR_SEAL_ROW_Y+5),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.46, _AMBER, 1, cv2.LINE_AA)
     _draw_button(panel, "SAVE", W//2, _CLR_SAVE_CY,
-                 (0, 140, 80) if cs.committed else (50, 50, 50), 120, _BTN_H)
+                 (0, 140, 80) if cs.committed else (50, 50, 50), _CLR_WIDE_BTN_W, _BTN_H)
     if cs.committed:
-        _draw_button(panel, "CLR ALL", W//2, _CLR_CLR_CY, (60, 40, 40), 120, _SEAL_PBTN_H)
+        _draw_button(panel, "CLR ALL", W//2, _CLR_CLR_CY, (60, 40, 40), _CLR_WIDE_BTN_W, _SEAL_PBTN_H)
     elif cs.pending_mask is not None:
         ht = "Adjust HSV then APPLY"
         (tw, _), _ = cv2.getTextSize(ht, cv2.FONT_HERSHEY_SIMPLEX, 0.36, 1)
@@ -2229,9 +2365,9 @@ def _colorize_mouse(event: int, x: int, y: int, flags: int, param) -> None:
                 cs.local_seal = max(_SEAL_MIN, cs.local_seal-1); _clr_rerun(cs)
             elif _hit_button(x, y, _SEAL_PLUS_CX, _CLR_SEAL_ROW_Y, _SEAL_PBTN_W, _SEAL_PBTN_H):
                 cs.local_seal = min(_SEAL_MAX, cs.local_seal+1); _clr_rerun(cs)
-            elif _hit_button(x, y, _CTRL_W//2, _CLR_SAVE_CY, 120, _BTN_H):
+            elif _hit_button(x, y, _CTRL_W//2, _CLR_SAVE_CY, _CLR_WIDE_BTN_W, _BTN_H):
                 if cs.committed: cs.saved = True; cs.done = True
-            elif cs.committed and _hit_button(x, y, _CTRL_W//2, _CLR_CLR_CY, 120, _SEAL_PBTN_H):
+            elif cs.committed and _hit_button(x, y, _CTRL_W//2, _CLR_CLR_CY, _CLR_WIDE_BTN_W, _SEAL_PBTN_H):
                 cs.committed.clear()
                 cs.painted_display = cs.warped_display.copy()
                 cs.pending_mask = None; cs.pending_seed = None; cs.dominant_hsv = None
@@ -2364,8 +2500,8 @@ def edit_colorize(
             except Exception:
                 continue
 
-    cv2.namedWindow(_CLR_WINDOW, cv2.WINDOW_AUTOSIZE)
-    cv2.setMouseCallback(_CLR_WINDOW, _colorize_mouse, cs)
+    view = cvview.View(_CLR_WINDOW, _colorize_mouse, cs, help_section="colorize",
+                       role=cvview.DIALOG)
 
     try:
         while not cs.done:
@@ -2376,17 +2512,14 @@ def edit_colorize(
                 cs.right_panel = _make_clr_right(cs)
                 cs.right_dirty = False
             ctrl  = _draw_clr_ctrl(cs)
-            h_max = max(ctrl.shape[0], cs.left_panel.shape[0], cs.right_panel.shape[0])
-            frame = np.hstack([
-                _pad_to_height(ctrl,            h_max),
-                _pad_to_height(cs.left_panel,   h_max),
-                _pad_to_height(cs.right_panel,  h_max),
-            ])
-            cv2.imshow(_CLR_WINDOW, frame)
+            frame, regions = _compose("colorize", [[ctrl, cs.left_panel, cs.right_panel]])
+            view.show(frame, regions)
             key = cv2.waitKey(20) & 0xFF
             if cv2.getWindowProperty(_CLR_WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                 break
-            if key in (ord("a"), ord("A")): 
+            if view.handle_key(key):
+                continue
+            if key in (ord("a"), ord("A")):
                 _clr_apply(cs)
             elif key in (ord("r"), ord("R")):
                 for sl, d in zip(cs.sliders, _CLR_SLIDER_DEFS): sl.value = d[3]
@@ -2571,8 +2704,8 @@ def _draw_pin_picker_panel(ps: _PinState) -> np.ndarray:
             (lw, _), _ = cv2.getTextSize(ln, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
             cv2.putText(panel, ln, (cx - lw // 2, 90 + i * 26),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.45, (200, 200, 200), 1, cv2.LINE_AA)
-        _draw_button(panel, "CONFIRM REPLACE", cx, 200, (0, 30, 180), _PIN_BTN_W, _PIN_BTN_H)
-        _draw_button(panel, "CANCEL", cx, 250, (70, 70, 70), _PIN_BTN_W, _PIN_BTN_H)
+        _draw_button(panel, "CONFIRM REPLACE", cx, _PIN_Y_CONFIRM, (0, 30, 180), _PIN_BTN_W, _PIN_BTN_H)
+        _draw_button(panel, "CANCEL", cx, _PIN_Y_CANCEL, (70, 70, 70), _PIN_BTN_W, _PIN_BTN_H)
         return panel
 
     items = ps.picker_items
@@ -2588,6 +2721,7 @@ def _draw_pin_picker_panel(ps: _PinState) -> np.ndarray:
         y0, y1 = cy - _PIN_PICK_H // 2, cy + _PIN_PICK_H // 2
         cv2.rectangle(panel, (x0, y0), (x1, y1), (55, 55, 55), -1)
         cv2.rectangle(panel, (x0, y0), (x1, y1), (150, 150, 150), 1)
+        _help_add(panel, "SESSION", x0, y0, x1 + 1, y1 + 1, it["stem"])
         cv2.putText(panel, _fit_text(it["stem"], _PIN_PICK_W - 12, 0.45), (x0 + 6, cy - 4),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1, cv2.LINE_AA)
         date = _dt.datetime.fromtimestamp(it["mtime"]).strftime("%Y-%m-%d")
@@ -2601,10 +2735,10 @@ def _draw_pin_picker_panel(ps: _PinState) -> np.ndarray:
     if n_pages > 1:
         pg = f"page {ps.picker_page + 1}/{n_pages}"
         (pw, _), _ = cv2.getTextSize(pg, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
-        cv2.putText(panel, pg, (cx - pw // 2, 572),
+        cv2.putText(panel, pg, (cx - pw // 2, _PIN_PAGE_Y - 28),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.40, (160, 160, 160), 1, cv2.LINE_AA)
-        _draw_button(panel, "<", cx - 70, 600, (55, 55, 75), 60, 26)
-        _draw_button(panel, ">", cx + 70, 600, (55, 55, 75), 60, 26)
+        _draw_button(panel, "<", cx - _PIN_PAGE_DX, _PIN_PAGE_Y, (55, 55, 75), _PIN_PAGE_BTN_W, _PIN_PAGE_BTN_H)
+        _draw_button(panel, ">", cx + _PIN_PAGE_DX, _PIN_PAGE_Y, (55, 55, 75), _PIN_PAGE_BTN_W, _PIN_PAGE_BTN_H)
     if ps.picker_msg:
         msg = _fit_text(ps.picker_msg, 270, 0.38)
         (mw, _), _ = cv2.getTextSize(msg, cv2.FONT_HERSHEY_SIMPLEX, 0.38, 1)
@@ -2671,8 +2805,8 @@ def _draw_pin_ctrl_panel(ps: _PinState) -> np.ndarray:
     cv2.putText(panel, fs_lbl, (cx - flw // 2, 310),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.40,
                 _PIN_HILITE if sel is not None else (130, 130, 130), 1, cv2.LINE_AA)
-    _draw_button(panel, "-", cx - 70, _PIN_Y_FONT, (55, 55, 75), 40, 26)
-    _draw_button(panel, "+", cx + 70, _PIN_Y_FONT, (55, 55, 75), 40, 26)
+    _draw_button(panel, "-", cx - _PIN_FONT_DX, _PIN_Y_FONT, (55, 55, 75), _PIN_FONT_BTN_W, _PIN_FONT_BTN_H, help_key="FONT -")
+    _draw_button(panel, "+", cx + _PIN_FONT_DX, _PIN_Y_FONT, (55, 55, 75), _PIN_FONT_BTN_W, _PIN_FONT_BTN_H, help_key="FONT +")
     scale_str = f"{_PIN_FONT_STEPS[cur_idx]:.1f}"
     (fsw, _), _ = cv2.getTextSize(scale_str, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
     cv2.putText(panel, scale_str, (cx - fsw // 2, _PIN_Y_FONT + 6),
@@ -2688,7 +2822,8 @@ def _draw_pin_ctrl_panel(ps: _PinState) -> np.ndarray:
     max_slots = _PIN_RET_PER_ROW * _PIN_RET_ROWS
     for i, p in enumerate(retired[:max_slots]):
         bx, by = _pin_retired_slot(i)
-        _draw_button(panel, str(p["id"]), bx, by, (70, 55, 40), _PIN_RET_BTN_W, _PIN_RET_BTN_H)
+        _draw_button(panel, str(p["id"]), bx, by, (70, 55, 40), _PIN_RET_BTN_W, _PIN_RET_BTN_H,
+                     help_key="RETIRED PIN")
     if len(retired) > max_slots:
         more = f"+{len(retired) - max_slots} more"
         cv2.putText(panel, more, (cx - 30, _PIN_Y_RET_ROW0 + _PIN_RET_ROWS * _PIN_RET_STEP_Y),
@@ -2823,9 +2958,9 @@ def _pin_picker_click(ps: _PinState, x: int, y: int) -> None:
     global _pin_last_browse_dir
     cx = _PIN_CTRL_W // 2
     if ps.picker_pending is not None:
-        if _hit_button(x, y, cx, 200, _PIN_BTN_W, _PIN_BTN_H):
+        if _hit_button(x, y, cx, _PIN_Y_CONFIRM, _PIN_BTN_W, _PIN_BTN_H):
             _pin_apply_import(ps, ps.picker_pending)
-        elif _hit_button(x, y, cx, 250, _PIN_BTN_W, _PIN_BTN_H):
+        elif _hit_button(x, y, cx, _PIN_Y_CANCEL, _PIN_BTN_W, _PIN_BTN_H):
             ps.picker_pending = None
         return
 
@@ -2851,10 +2986,10 @@ def _pin_picker_click(ps: _PinState, x: int, y: int) -> None:
         _pin_choose(ps, item)
         return
     if n_pages > 1:
-        if _hit_button(x, y, cx - 70, 600, 60, 26):
+        if _hit_button(x, y, cx - _PIN_PAGE_DX, _PIN_PAGE_Y, _PIN_PAGE_BTN_W, _PIN_PAGE_BTN_H):
             ps.picker_page = max(0, ps.picker_page - 1)
             return
-        if _hit_button(x, y, cx + 70, 600, 60, 26):
+        if _hit_button(x, y, cx + _PIN_PAGE_DX, _PIN_PAGE_Y, _PIN_PAGE_BTN_W, _PIN_PAGE_BTN_H):
             ps.picker_page = min(n_pages - 1, ps.picker_page + 1)
             return
     start = ps.picker_page * _PIN_PICK_ROWS
@@ -2922,8 +3057,8 @@ def _run_pin_labels(
                 sel["color"] = "white" if sel["color"] == "black" else "black"
             else:
                 ps.text_color = "white" if ps.text_color == "black" else "black"
-        elif _hit_button(x, y, cx - 70, _PIN_Y_FONT, 40, 26) or \
-                _hit_button(x, y, cx + 70, _PIN_Y_FONT, 40, 26):
+        elif _hit_button(x, y, cx - _PIN_FONT_DX, _PIN_Y_FONT, _PIN_FONT_BTN_W, _PIN_FONT_BTN_H) or \
+                _hit_button(x, y, cx + _PIN_FONT_DX, _PIN_Y_FONT, _PIN_FONT_BTN_W, _PIN_FONT_BTN_H):
             step = -1 if x < cx else 1
             if sel is not None:
                 i = _pin_font_idx(float(sel["font_scale"]))
@@ -3016,15 +3151,15 @@ def _run_pin_labels(
             ps.selected_id = None
         ps.dirty = True
 
-    cv2.namedWindow(_PIN_WINDOW, cv2.WINDOW_AUTOSIZE)
-    cv2.setMouseCallback(_PIN_WINDOW, _pin_mouse)
+    view = cvview.View(_PIN_WINDOW, _pin_mouse, help_section="pins",
+                       role=cvview.DIALOG)
 
     try:
         while not ps.done:
             if ps.dirty:
                 _pin_render(ps, dw, dh)
-            frame = np.hstack([ps.ctrl_panel, ps.center_panel, ps.right_panel])
-            cv2.imshow(_PIN_WINDOW, frame)
+            frame, regions = _compose("pins", [[ps.ctrl_panel, ps.center_panel, ps.right_panel]])
+            view.show(frame, regions)
             key_ex = cv2.waitKeyEx(30)
             if cv2.getWindowProperty(_PIN_WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                 break
@@ -3035,6 +3170,8 @@ def _run_pin_labels(
                     _pin_delete_selected(ps)
                 continue
             key = key_ex & 0xFF
+            if view.handle_key(key):
+                continue
             if key == 27 and ps.picker_open:
                 ps.picker_open    = False
                 ps.picker_pending = None
@@ -3057,22 +3194,22 @@ def _run_pin_labels(
 
 
 _PP_WINDOW     = "paintscan - print preview  (S=save  Esc=close)"
-_PP_CTRL_W     = 300
-_PP_DISP_H     = 700   # target display height for centre and right panels
+_PP_CTRL_W     = _lay("preview", "ctrl_w")
+_PP_DISP_H     = _lay("preview", "disp_h")   # target display height for centre and right panels
 
-_PP_GRAY_SLIDER_Y  = 80    # brightness
-_PP_GAMMA_SLIDER_Y = 118   # shadow lift (gamma)
-_PP_FLOOR_SLIDER_Y = 156   # dark floor
-_PP_THICK_SLIDER_Y = 194   # line thickness
-_PP_BORDER_BTN_CY  = 264
-_PP_GRAY_BTN_CY    = 302
-_PP_OVL_BTN_CY     = 340
-_PP_SAVE_BTN_CY    = 414
-_PP_CLOSE_BTN_CY   = 456
-_PP_BTN_W, _PP_BTN_H = 180, 30
+_PP_GRAY_SLIDER_Y  = _lay("preview", "gray_slider_y")    # brightness
+_PP_GAMMA_SLIDER_Y = _lay("preview", "gamma_slider_y")   # shadow lift (gamma)
+_PP_FLOOR_SLIDER_Y = _lay("preview", "floor_slider_y")   # dark floor
+_PP_THICK_SLIDER_Y = _lay("preview", "thick_slider_y")   # line thickness
+_PP_BORDER_BTN_CY  = _lay("preview", "border_btn_cy")
+_PP_GRAY_BTN_CY    = _lay("preview", "gray_btn_cy")
+_PP_OVL_BTN_CY     = _lay("preview", "ovl_btn_cy")
+_PP_SAVE_BTN_CY    = _lay("preview", "save_btn_cy")
+_PP_CLOSE_BTN_CY   = _lay("preview", "close_btn_cy")
+_PP_BTN_W, _PP_BTN_H = _lay("preview", "btn_w"), _lay("preview", "btn_h")
 
-_PP_SLIDER_X0 = 20
-_PP_SLIDER_X1 = _PP_CTRL_W - 20
+_PP_SLIDER_X0 = _lay("preview", "slider_inset")
+_PP_SLIDER_X1 = _PP_CTRL_W - _PP_SLIDER_X0
 
 
 @dataclass
@@ -3189,6 +3326,10 @@ def _pp_render(ps: _PPState, disp_w: int, disp_h: int) -> None:
     cv2.circle(ctrl, (thx, _PP_THICK_SLIDER_Y), 10, (220,220,220), 1)
     cv2.putText(ctrl, f"{ps.thickness}px", (_PP_SLIDER_X0, _PP_THICK_SLIDER_Y + 18),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.40, (120,120,120), 1, cv2.LINE_AA)
+
+    for _lbl, _sy in (("Gray brightness", _PP_GRAY_SLIDER_Y), ("Shadow lift", _PP_GAMMA_SLIDER_Y),
+                      ("Dark floor", _PP_FLOOR_SLIDER_Y), ("Line thickness", _PP_THICK_SLIDER_Y)):
+        _help_add(ctrl, _lbl, 6, _sy - 30, _PP_CTRL_W - 6, _sy + 22)
 
     cv2.line(ctrl, (10, _PP_THICK_SLIDER_Y + 30), (_PP_CTRL_W-10, _PP_THICK_SLIDER_Y + 30),
              (55,55,55), 1)
@@ -3351,18 +3492,20 @@ def _run_print_preview(
         elif event == cv2.EVENT_LBUTTONUP:
             drag[0] = False
 
-    cv2.namedWindow(_PP_WINDOW, cv2.WINDOW_AUTOSIZE)
-    cv2.setMouseCallback(_PP_WINDOW, _pp_mouse)
+    view = cvview.View(_PP_WINDOW, _pp_mouse, help_section="preview",
+                       role=cvview.DIALOG)
 
     try:
         while not ps.done:
             if ps.dirty:
                 _pp_render(ps, disp_w, disp_h)
-            frame = np.hstack([ps.ctrl_panel, ps.center_panel, ps.right_panel])
-            cv2.imshow(_PP_WINDOW, frame)
+            frame, regions = _compose("preview", [[ps.ctrl_panel, ps.center_panel, ps.right_panel]])
+            view.show(frame, regions)
             key = cv2.waitKey(30) & 0xFF
             if cv2.getWindowProperty(_PP_WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                 break
+            if view.handle_key(key):
+                continue
             if key == 27 or key in (ord("q"), ord("Q")):
                 break
             elif key in (ord("s"), ord("S")):
@@ -3386,15 +3529,15 @@ _EX_WINDOW = "paintscan - shape export  (M=mode  E=export  R=regen  Esc=close)"
 #               the user joins into a ring.
 _EX_MODES      = ("region", "sketch")
 _ex_last_mode  = "region"          # remembered across export windows
-_EX_TAB_W, _EX_TAB_H = 70, 22
-_EX_TAB_CY     = 17
-_EX_TAB_CX     = {"region": 186, "sketch": 262}
+_EX_TAB_W, _EX_TAB_H = _lay("export", "tab_w"), _lay("export", "tab_h")
+_EX_TAB_CY     = _lay("export", "tab_cy")
+_EX_TAB_CX     = {"region": _lay("export", "tab_region_cx"), "sketch": _lay("export", "tab_sketch_cx")}
 
-_EX_CTRL_W   = 300
-_EX_CTRL_TOP = 38
-_EX_DISP_H   = 700   # fixed target panel height, as print preview does
-_EX_BAND_H   = 58
-_EX_HANDLE_R = 9
+_EX_CTRL_W   = _lay("export", "ctrl_w")
+_EX_CTRL_TOP = _lay("export", "ctrl_top")
+_EX_DISP_H   = _lay("export", "disp_h")   # fixed target panel height, as print preview does
+_EX_BAND_H   = _lay("export", "band_h")
+_EX_HANDLE_R = _lay("export", "handle_r")
 
 # Slider order must match _EX_SLIDER_DEFS
 _EX_SLIDER_DEFS = [
@@ -3420,7 +3563,7 @@ _EX_FILL_COL   = (120, 230, 140)   # region tint on the edge map (BGR)
 _EX_LEAK_FRAC  = 0.60              # fill larger than this -> warn about a leak
 _EX_PIN_REACH  = 40                # display px: pin outside a ring still names it
 
-_EX_BTN_W, _EX_BTN_H = 200, 30
+_EX_BTN_W, _EX_BTN_H = _lay("export", "btn_w"), _lay("export", "btn_h")
 _EX_BTN_CX     = _EX_CTRL_W // 2
 _EX_REGEN_CY   = _EX_CTRL_TOP + 5 * _EX_BAND_H + 26
 _EX_EXPORT_CY  = _EX_REGEN_CY + 40
@@ -3724,6 +3867,7 @@ def _ex_draw_ctrl(es: _ExportState) -> np.ndarray:
         label  = sl.label + ("  [LOCKED]" if locked else "")
         cv2.putText(P, label, (_TRACK_X0, ty - 22),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.46, col, 1, cv2.LINE_AA)
+        _help_add(P, sl.label, 10, ty - 36, _EX_CTRL_W - 10, ty + 26, label)
         cv2.line(P, (_TRACK_X0, ty), (_TRACK_X1, ty), (90, 90, 90), 2)
         hx = sl.handle_x()
         cv2.circle(P, (hx, ty), _EX_HANDLE_R, col, -1)
@@ -4105,8 +4249,8 @@ def _run_export(state: "_EdgemapState", out_dir: Path) -> None:
     else:
         _ex_regen(es)
 
-    cv2.namedWindow(_EX_WINDOW, cv2.WINDOW_AUTOSIZE)
-    cv2.setMouseCallback(_EX_WINDOW, _ex_mouse, es)
+    view = cvview.View(_EX_WINDOW, _ex_mouse, es, help_section="export",
+                       role=cvview.DIALOG)
     try:
         while not es.done:
             if es.dirty:
@@ -4114,13 +4258,8 @@ def _run_export(state: "_EdgemapState", out_dir: Path) -> None:
                 es.work_panel = _ex_draw_work(es)
                 es.ink_panel  = _ex_draw_right(es)
                 es.dirty = False
-            target_h = max(es.ctrl_panel.shape[0],
-                           es.work_panel.shape[0],
-                           es.ink_panel.shape[0])
-            frame = np.hstack([_pad_to_height(es.ctrl_panel, target_h),
-                               _pad_to_height(es.work_panel, target_h),
-                               _pad_to_height(es.ink_panel,  target_h)])
-            cv2.imshow(_EX_WINDOW, frame)
+            frame, regions = _compose("export", [[es.ctrl_panel, es.work_panel, es.ink_panel]])
+            view.show(frame, regions)
 
             if es.export_requested:
                 es.export_requested = False
@@ -4130,6 +4269,8 @@ def _run_export(state: "_EdgemapState", out_dir: Path) -> None:
             key = cv2.waitKey(20) & 0xFF
             if cv2.getWindowProperty(_EX_WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                 break
+            if view.handle_key(key):
+                continue
             if key == 27 or key in (ord("q"), ord("Q")):
                 if es.armed_end is not None:
                     es.armed_end = None
@@ -4329,10 +4470,10 @@ def edit_edgemap(
                     master_scaled, take_sliders, state.patches, state.super_areas)
                 take.thumbnail = _generate_thumbnail(take.display_inv_gray)
 
-    cv2.namedWindow(_EDGEMAP_WINDOW, cv2.WINDOW_NORMAL)
-    cv2.setMouseCallback(_EDGEMAP_WINDOW, _edgemap_mouse, state)
+    view = cvview.View(_EDGEMAP_WINDOW, _edgemap_mouse, state, help_section="edgemap",
+                       role=cvview.MAIN)
 
-    # Bootstrap — build the first frame, then lock the window to its exact size.
+    # Bootstrap — build the first frame; the view sizes the window to fit it.
     _boot_ctrl = _draw_ctrl_panel(
         state.sliders,
         sum(1 for t in state.takes if t.index > 0),
@@ -4347,17 +4488,11 @@ def edit_edgemap(
     _bt_h = max(_boot_ctrl.shape[0], state.edge_panel.shape[0], master_panel.shape[0])
     state.main_panel_h = _bt_h
     _boot_info = _draw_info_panel(state, _bt_h)
-    _boot_main = np.hstack([
-        _pad_to_height(_boot_ctrl,       _bt_h),
-        _pad_to_height(_boot_info,       _bt_h),
-        _pad_to_height(state.edge_panel, _bt_h),
-        _pad_to_height(master_panel,     _bt_h),
-    ])
-    state.window_w = _boot_main.shape[1]
+    _boot_main = [_boot_ctrl, _boot_info, state.edge_panel, master_panel]
+    state.window_w = sum(p.shape[1] for p in _boot_main)
     _boot_film  = _make_filmstrip_panel(state, state.window_w)
-    boot_frame  = np.vstack([_boot_main, _boot_film])
-    cv2.imshow(_EDGEMAP_WINDOW, boot_frame)
-    cv2.resizeWindow(_EDGEMAP_WINDOW, boot_frame.shape[1], boot_frame.shape[0])
+    boot_frame, boot_regions = _compose("edgemap", [_boot_main, [_boot_film]])
+    view.show(boot_frame, boot_regions)
     cv2.waitKey(1)
 
     try:
@@ -4478,20 +4613,18 @@ def edit_edgemap(
             state.main_panel_h = target_h
             info_panel         = _draw_info_panel(state, target_h)
 
-            main_row = np.hstack([
-                _pad_to_height(ctrl_panel,  target_h),
-                _pad_to_height(info_panel,  target_h),
-                _pad_to_height(mid_panel,   target_h),
-                _pad_to_height(right_panel, target_h),
-            ])
-            state.window_w = main_row.shape[1]
-            film_panel = _make_filmstrip_panel(state, state.window_w)
-            cv2.imshow(_EDGEMAP_WINDOW, np.vstack([main_row, film_panel]))
+            main_panels    = [ctrl_panel, info_panel, mid_panel, right_panel]
+            state.window_w = sum(p.shape[1] for p in main_panels)
+            film_panel     = _make_filmstrip_panel(state, state.window_w)
+            frame, regions = _compose("edgemap", [main_panels, [film_panel]])
+            view.show(frame, regions)
 
             # Key handling
             key = cv2.waitKey(20) & 0xFF
             if cv2.getWindowProperty(_EDGEMAP_WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                 state.done = True
+            if view.handle_key(key):
+                key = 0xFF                # consumed: matches no binding below
 
             if key in (ord("t"), ord("T")):
                 _do_take(state)
@@ -4585,10 +4718,7 @@ def edit_edgemap(
 
 
     finally:
-        try:
-            cv2.destroyWindow(_EDGEMAP_WINDOW)
-        except Exception:
-            pass
+        view.close()
 
     new_takes = [
         {
