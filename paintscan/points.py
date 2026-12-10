@@ -115,7 +115,8 @@ def resolve_points_dir(fallback: Path) -> tuple[Path, bool]:
     raw = cfg.get("points_out_dir")
     if not raw:
         print(f"[WARN] No 'points_out_dir' in {CONFIG_PATH} — "
-              f"falling back to {fallback}")
+              f"falling back to {fallback}  (copy config.example.json to "
+              f"config.json to set it)")
         return Path(fallback), False
     try:
         d = Path(raw).expanduser()

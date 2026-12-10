@@ -10,3 +10,5 @@ out/
 *.png
 *.tif
 *.bmp
+# Per-machine settings (written by the app); start from config.example.json
+config.json
