@@ -79,16 +79,28 @@ MAX_RING_AREA_FRAC = 0.80
 # Resolved from __file__ so the file is found regardless of the working
 # directory main.py is launched from.
 CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
+EXAMPLE_CONFIG_PATH = CONFIG_PATH.with_name("config.example.json")
 
 
-def load_config() -> dict:
-    """Load the config.  Never raises; missing/corrupt -> {}."""
+def _read_json_dict(path: Path) -> dict:
     try:
-        with open(CONFIG_PATH, "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8") as fh:
             data = json.load(fh)
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def load_config() -> dict:
+    """Load the config: config.example.json defaults, overlaid by config.json.
+
+    A key missing from config.json (or a missing config.json) takes the
+    shipped default, so e.g. shape export still lands in Shape Studio's
+    interface folder.  Never raises; nothing readable -> {}.
+    """
+    cfg = _read_json_dict(EXAMPLE_CONFIG_PATH)
+    cfg.update(_read_json_dict(CONFIG_PATH))
+    return cfg
 
 
 def save_config(cfg: dict) -> bool:
@@ -114,9 +126,8 @@ def resolve_points_dir(fallback: Path) -> tuple[Path, bool]:
     cfg = load_config()
     raw = cfg.get("points_out_dir")
     if not raw:
-        print(f"[WARN] No 'points_out_dir' in {CONFIG_PATH} — "
-              f"falling back to {fallback}  (copy config.example.json to "
-              f"config.json to set it)")
+        print(f"[WARN] No 'points_out_dir' in {CONFIG_PATH} or "
+              f"{EXAMPLE_CONFIG_PATH.name} — falling back to {fallback}")
         return Path(fallback), False
     try:
         d = Path(raw).expanduser()
