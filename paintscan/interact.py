@@ -3520,7 +3520,7 @@ def _run_print_preview(
 # Shape export dialog  (points list)
 # ===========================================================================
 
-_EX_WINDOW = "paintscan - shape export  (M=mode  E=export  R=regen  Esc=close)"
+_EX_WINDOW = "paintscan - shape export  (M=mode  E=export  R=regen  +/-=zoom  F=fit  Esc=close)"
 
 # Two modes share the window, the vertex editor and the writer:
 #   "region" -- paintings: click inside an area of the Lab edge map; its
@@ -3529,6 +3529,18 @@ _EX_WINDOW = "paintscan - shape export  (M=mode  E=export  R=regen  Esc=close)"
 #               the user joins into a ring.
 _EX_MODES      = ("region", "sketch")
 _ex_last_mode  = "region"          # remembered across export windows
+
+# Region mode fills an area one of two ways:
+#   "colour" -- the full-size painting: every connected pixel close to the
+#               clicked colour (a magic wand).  Keeps thin parts and sharp
+#               corners; best for flat colour.
+#   "lines"  -- the Lab edge map: everything the edge lines enclose.  For
+#               shaded or textured areas where colour alone leaks.
+_EX_FILLS      = ("colour", "lines")
+_ex_last_fill  = "colour"          # remembered across export windows
+_EX_FILL_LABEL = {"colour": "BY COLOUR", "lines": "BY LINES"}
+_EX_FILL_CX    = {"colour": 115, "lines": 225}
+_EX_FILL_W, _EX_FILL_H = 100, 26
 _EX_TAB_W, _EX_TAB_H = _lay("export", "tab_w"), _lay("export", "tab_h")
 _EX_TAB_CY     = _lay("export", "tab_cy")
 _EX_TAB_CX     = {"region": _lay("export", "tab_region_cx"), "sketch": _lay("export", "tab_sketch_cx")}
@@ -3548,17 +3560,37 @@ _EX_SLIDER_DEFS = [
     ("PRUNE",     points.PRUNE_MIN,     points.PRUNE_MAX,     points.PRUNE_DEFAULT,     (255, 220, 120)),
 ]
 
-# Region-mode sliders.  SEAL bridges gaps in the edge lines so the fill does
-# not leak; SIMPLIFY is the outline tolerance in half display pixels.
+# Region-mode sliders, one set per fill.  LINES: SEAL bridges gaps in the
+# edge lines so the fill does not leak; SMOOTH rounds off the nicks and pixel
+# steps of the fill (edge-map px); SIMPLIFY is the outline tolerance in half
+# display pixels.  COLOUR: TOLERANCE is the Lab distance from the clicked
+# colour; SIMPLIFY is the outline tolerance in full-image px.
 _EX_REGION_SLIDER_DEFS = [
     ("SEAL px",       _SEAL_MIN,             _SEAL_MAX,             _SEAL_DEFAULT,            (120, 200, 255)),
+    ("SMOOTH px",     points.SMOOTH_MIN,     points.SMOOTH_MAX,     points.SMOOTH_DEFAULT,    (255, 180, 120)),
     ("SIMPLIFY x0.5", points.SIMPLIFY_MIN,   points.SIMPLIFY_MAX,   points.SIMPLIFY_DEFAULT,  (120, 255, 160)),
 ]
-_EX_REGION_HINTS = [
-    "closes gaps in edge lines;",
-    "raise it if the fill leaks",
-    "higher = fewer vertices",
+_EX_COLOUR_SLIDER_DEFS = [
+    ("TOLERANCE",   points.COLOUR_TOL_MIN,  points.COLOUR_TOL_MAX,  points.COLOUR_TOL_DEFAULT,  (120, 200, 255)),
+    ("SIMPLIFY px", points.SIMPLIFY_PX_MIN, points.SIMPLIFY_PX_MAX, points.SIMPLIFY_PX_DEFAULT, (120, 255, 160)),
 ]
+_EX_FILL_HINTS = {
+    "colour": ["TOLERANCE: how far a colour may stray",
+               "  from the clicked one; raise it to",
+               "  take in shading, lower it if it leaks",
+               "SIMPLIFY: painting px; higher = fewer"],
+    "lines":  ["SEAL: closes gaps; raise if fill leaks",
+               "SMOOTH: rounds off nicks and steps",
+               "SIMPLIFY: higher = fewer vertices"],
+}
+_EX_FILL_CY    = _lay("export", "ctrl_top") + 24   # fill toggle, in the first slider band
+
+# Zoomed view of the work panel
+_EX_ZOOMS      = (1, 2, 3, 4, 6, 8)   # times the fit view; 1 = fit
+_EX_BANNER_H   = 24
+_EX_SBAR       = 10                   # scroll bar thickness, panel px
+_EX_NAV_COL    = (0, 220, 255)        # view box on the right panel
+_EX_ZOOM_HELP  = {"-": "ZOOM -", "+": "ZOOM +", "FIT": "FIT"}
 _EX_FILL_COL   = (120, 230, 140)   # region tint on the edge map (BGR)
 _EX_LEAK_FRAC  = 0.60              # fill larger than this -> warn about a leak
 _EX_PIN_REACH  = 40                # display px: pin outside a ring still names it
@@ -3606,7 +3638,7 @@ class _ExportState:
     rx:             float                    # display -> full scale
     ry:             float
     sliders:        list = field(default_factory=list)
-    chains:         list = field(default_factory=list)   # [{pts, closed}]
+    chains:         list = field(default_factory=list)   # [{pts: float32 (N,2) full-image px, closed}]
     drag_idx:       Optional[int] = None     # slider being dragged
     vdrag:          Optional[tuple] = None   # (chain_idx, vertex_idx) being dragged
     armed_end:      Optional[tuple] = None   # (chain_idx, 0 or -1)
@@ -3630,21 +3662,182 @@ class _ExportState:
 
     # Region mode.  The edge map is kept at its own (edge-map window)
     # resolution so its one-pixel lines are never resampled before filling.
+    fill:           str  = "colour"              # "colour" (the painting) or "lines" (the edge map)
     edge_inv:       Optional[np.ndarray] = None  # 255 = background, 0 = edge
     edge_disp:      Optional[np.ndarray] = None  # edge map resampled to display, BGR
-    esx:            float = 1.0                  # edge-map px -> display px
-    esy:            float = 1.0
+    edge_bgr:       Optional[np.ndarray] = None  # edge map at its own size, BGR (zoomed view)
+    lab_full:       Optional[np.ndarray] = None  # full-size painting prepared for the colour fill
     pins:           list = field(default_factory=list)
-    rsliders:       list = field(default_factory=list)
-    seeds:          list = field(default_factory=list)   # [(x, y)] in edge-map px
-    region_mask:    Optional[np.ndarray] = None          # edge-map px, 255 = inside
+    rsliders:       list = field(default_factory=list)   # LINES fill
+    csliders:       list = field(default_factory=list)   # COLOUR fill
+    seeds:          list = field(default_factory=list)   # [(x, y)] in full-image px
+    region_mask:    Optional[np.ndarray] = None          # 255 = inside; edge-map px (lines) or full px (colour)
+
+    # Zoomed view of the work panel.  Outline points are in full-image px;
+    # the panel shows the image at `zoom` times the fit size, its top-left at
+    # `pan` px of that zoomed image.  zoom 1 is the fit view, pan (0, 0).
+    zoom:           int  = 1
+    pan:            list = field(default_factory=lambda: [0, 0])
+    view_cache:     dict = field(default_factory=dict)
+    sbar_drag:      Optional[tuple] = None   # (axis, grab offset) while dragging a scroll bar
+    nav_drag:       bool = False             # dragging the view box on the right panel
 
     def val(self, i: int) -> int:
         return self.sliders[i].value
 
 
 def _ex_sliders(es: _ExportState) -> list:
-    return es.rsliders if es.mode == "region" else es.sliders
+    if es.mode != "region":
+        return es.sliders
+    return es.csliders if es.fill == "colour" else es.rsliders
+
+
+def _ex_slider_ty(es: _ExportState, i: int) -> int:
+    """Track y of slider *i*.  In region mode the first band holds the fill toggle."""
+    band = i + (1 if es.mode == "region" else 0)
+    return _EX_CTRL_TOP + band * _EX_BAND_H + 34
+
+
+def _ex_set_fill(es: _ExportState, fill: str) -> None:
+    """Switch the region fill and re-fill the same clicks the other way."""
+    global _ex_last_fill
+    if fill == es.fill or fill not in _EX_FILLS:
+        return
+    es.fill = _ex_last_fill = fill
+    es.drag_idx = None
+    _ex_region_regen(es)
+
+
+# ---------------------------------------------------------------------------
+# Zoomed view
+# ---------------------------------------------------------------------------
+
+def _ex_disp_size(es: _ExportState) -> tuple[int, int]:
+    dh, dw = es.warped_display.shape[:2]
+    return dw, dh
+
+
+def _ex_to_screen(es: _ExportState, pts) -> np.ndarray:
+    """Full-image px -> work panel px (float32, may lie outside the panel)."""
+    p   = np.asarray(pts, np.float32).reshape(-1, 2)
+    out = np.empty_like(p)
+    out[:, 0] = p[:, 0] / es.rx * es.zoom - es.pan[0]
+    out[:, 1] = p[:, 1] / es.ry * es.zoom - es.pan[1]
+    return out
+
+
+def _ex_to_full(es: _ExportState, sx: float, sy: float) -> tuple[float, float]:
+    """Work panel px -> full-image px, kept inside the image."""
+    h_full, w_full = es.warped_full.shape[:2]
+    fx = (sx + es.pan[0]) / es.zoom * es.rx
+    fy = (sy + es.pan[1]) / es.zoom * es.ry
+    return (max(0.0, min(float(fx), w_full - 1.0)),
+            max(0.0, min(float(fy), h_full - 1.0)))
+
+
+def _ex_clamp_pan(es: _ExportState) -> None:
+    dw, dh = _ex_disp_size(es)
+    es.pan[0] = int(max(0, min(es.pan[0], dw * es.zoom - dw)))
+    es.pan[1] = int(max(0, min(es.pan[1], dh * es.zoom - dh)))
+
+
+def _ex_set_zoom(es: _ExportState, z: int, centre: Optional[tuple] = None) -> None:
+    """Zoom to *z*, putting *centre* (fit-view px) mid-panel; by default
+    whatever is mid-panel now stays there."""
+    dw, dh = _ex_disp_size(es)
+    if centre is None:
+        centre = ((es.pan[0] + dw / 2) / es.zoom, (es.pan[1] + dh / 2) / es.zoom)
+    es.zoom = int(z)
+    es.pan  = [int(round(centre[0] * es.zoom - dw / 2)),
+               int(round(centre[1] * es.zoom - dh / 2))]
+    _ex_clamp_pan(es)
+    es.view_cache.clear()
+    es.dirty = True
+
+
+def _ex_zoom_step(es: _ExportState, step: int) -> None:
+    """One zoom level in (+1) or out (-1).  Zooming in from the fit view goes
+    straight to the selection, as large as fits."""
+    if step > 0 and es.zoom == 1 and es.chains:
+        dw, dh = _ex_disp_size(es)
+        p = np.vstack([c["pts"] for c in es.chains]) / np.array([es.rx, es.ry], np.float32)
+        (x0, y0), (x1, y1) = p.min(0), p.max(0)
+        room = 0.85 * min(dw / max(float(x1 - x0), 1.0), dh / max(float(y1 - y0), 1.0))
+        z = max([v for v in _EX_ZOOMS if v <= room] + [_EX_ZOOMS[1]])
+        _ex_set_zoom(es, z, ((x0 + x1) / 2, (y0 + y1) / 2))
+        return
+    i = _EX_ZOOMS.index(es.zoom) + step
+    if 0 <= i < len(_EX_ZOOMS):
+        _ex_set_zoom(es, _EX_ZOOMS[i])
+
+
+def _ex_view(es: _ExportState, src: np.ndarray, interp: int,
+             key: Optional[str] = None) -> np.ndarray:
+    """What the work panel shows of *src* (any size, covering the whole image),
+    at panel size.  The zoomed copy of *src* is cached under *key*."""
+    dw, dh = _ex_disp_size(es)
+    zw, zh = dw * es.zoom, dh * es.zoom
+    big = es.view_cache.get(key) if key else None
+    if big is None:
+        if src.shape[1] == zw and src.shape[0] == zh:
+            big = src
+        else:
+            big = cv2.resize(src, (zw, zh), interpolation=(
+                cv2.INTER_AREA if zw < src.shape[1] else interp))
+        if key:
+            es.view_cache[key] = big
+    px, py = es.pan
+    return big[py:py + dh, px:px + dw].copy()
+
+
+def _ex_sbar_geom(es: _ExportState, axis: int) -> tuple[int, int, float, float]:
+    """(track start, track length, thumb start, thumb end) of a scroll bar;
+    axis 0 = horizontal (bottom edge), 1 = vertical (right edge, below the banner)."""
+    dw, dh = _ex_disp_size(es)
+    vis    = (dw, dh)[axis]
+    start  = 0 if axis == 0 else _EX_BANNER_H
+    length = (dw - _EX_SBAR) if axis == 0 else (dh - _EX_SBAR - _EX_BANNER_H)
+    total  = vis * es.zoom
+    return (start, length, es.pan[axis] * length / total,
+            (es.pan[axis] + vis) * length / total)
+
+
+def _ex_sbar_hit(es: _ExportState, dx: int, dy: int) -> Optional[tuple]:
+    """(axis, grab offset) if (dx, dy) is on a scroll bar."""
+    dw, dh = _ex_disp_size(es)
+    for axis in (0, 1):
+        start, length, t0, t1 = _ex_sbar_geom(es, axis)
+        along, across = (dx, dy) if axis == 0 else (dy, dx)
+        edge = dh if axis == 0 else dw
+        if across >= edge - _EX_SBAR and start <= along < start + length:
+            pos  = along - start
+            grab = (pos - t0) if t0 <= pos < t1 else (t1 - t0) / 2
+            return axis, grab
+    return None
+
+
+def _ex_sbar_drag(es: _ExportState, dx: int, dy: int) -> None:
+    axis, grab = es.sbar_drag
+    dw, dh = _ex_disp_size(es)
+    start, length, _t0, _t1 = _ex_sbar_geom(es, axis)
+    along = dx if axis == 0 else dy
+    vis   = (dw, dh)[axis]
+    es.pan[axis] = int((along - start - grab) * vis * es.zoom / max(1, length))
+    _ex_clamp_pan(es)
+    es.dirty = True
+
+
+def _ex_nav_to(es: _ExportState, nx: int, ny: int) -> None:
+    """Centre the zoomed view on right-panel (fit-view) point (nx, ny)."""
+    dw, dh = _ex_disp_size(es)
+    es.pan = [int(nx * es.zoom - dw / 2), int(ny * es.zoom - dh / 2)]
+    _ex_clamp_pan(es)
+    es.dirty = True
+
+
+def _ex_zoom_buttons(dw: int) -> list:
+    """(label, cx, width) of the zoom buttons in the work panel banner."""
+    return [("-", dw - 110, 24), ("+", dw - 82, 24), ("FIT", dw - 42, 40)]
 
 
 def _ex_set_mode(es: _ExportState, mode: str) -> None:
@@ -3667,46 +3860,67 @@ def _ex_set_mode(es: _ExportState, mode: str) -> None:
 
 
 def _ex_region_regen(es: _ExportState) -> None:
-    """Fill every seed's area of the edge map and trace the outline.
-    Discards manual edits."""
+    """Fill every seed's area and trace the outline.  Discards manual edits.
+
+    The COLOUR fill works on the full-size painting, the LINES fill on the
+    edge map at its own size.  Either way the outline is in full-image px."""
     es.edited    = False
     es.armed_end = None
     es.vdrag     = None
     es.dirty     = True
     if not es.seeds:
         es.chains, es.region_mask = [], None
-        es.status     = "click inside a shape on the edge map"
+        es.status     = "click inside a shape"
         es.status_col = (200, 200, 200)
         return
 
-    seal = es.rsliders[0].value
-    eh, ew = es.edge_inv.shape[:2]
-    mask = np.zeros((eh, ew), np.uint8)
-    for sx, sy in es.seeds:
-        mask |= _flood_fill_region(es.edge_inv, sx, sy, seal)
-    # Sealing fattens the lines, so the fill stops short of them and its
-    # corners round off.  Grow it back one pixel at a time through non-edge
-    # pixels only (the real lines stop it, so corners come back sharp), then
-    # one more pixel onto the line so neighbouring shapes share a boundary.
-    free = (es.edge_inv > 0).astype(np.uint8) * 255
-    sq3  = np.ones((3, 3), np.uint8)
-    for _ in range(seal + 1):
-        mask = cv2.dilate(mask, sq3) & free
-    mask = cv2.dilate(mask, sq3)
+    h_full, w_full = es.warped_full.shape[:2]
+    if es.fill == "colour":
+        tol  = es.csliders[0].value
+        mask = None
+        for sx, sy in es.seeds:
+            m = points.colour_mask(es.lab_full, sx, sy, tol)
+            if m is not None:
+                mask = m if mask is None else (mask | m)
+        if mask is None:
+            es.chains, es.region_mask = [], None
+            es.status     = "no colour near the click within TOLERANCE - raise it"
+            es.status_col = (80, 140, 240)
+            return
+        rings     = points.rings_from_mask(mask, es.csliders[1].value)
+        scale     = np.array([1.0, 1.0], np.float32)
+        leak_hint = "lower TOLERANCE"
+    else:
+        seal = es.rsliders[0].value
+        eh, ew = es.edge_inv.shape[:2]
+        mask = np.zeros((eh, ew), np.uint8)
+        for sx, sy in es.seeds:
+            ex = max(0, min(int(sx * ew / w_full), ew - 1))
+            ey = max(0, min(int(sy * eh / h_full), eh - 1))
+            mask |= _flood_fill_region(es.edge_inv, ex, ey, seal)
+        # Sealing fattens the lines, so the fill stops short of them and its
+        # corners round off.  Grow it back one pixel at a time through non-edge
+        # pixels only (the real lines stop it, so corners come back sharp), then
+        # one more pixel onto the line so neighbouring shapes share a boundary.
+        free = (es.edge_inv > 0).astype(np.uint8) * 255
+        sq3  = np.ones((3, 3), np.uint8)
+        for _ in range(seal + 1):
+            mask = cv2.dilate(mask, sq3) & free
+        mask = cv2.dilate(mask, sq3)
+        dw   = es.warped_display.shape[1]
+        eps_edge  = (es.rsliders[2].value * 0.5) * ew / max(1, dw)   # half display px -> edge px
+        rings     = points.rings_from_mask(mask, eps_edge, es.rsliders[1].value)
+        scale     = np.array([w_full / ew, h_full / eh], np.float32)
+        leak_hint = "raise SEAL"
+
     es.region_mask = mask
+    es.chains = [{"pts": (r * scale).astype(np.float32), "closed": True} for r in rings]
 
-    eps_edge = (es.rsliders[1].value * 0.5) / max(es.esx, 1e-6)
-    rings = points.rings_from_mask(mask, eps_edge)
-    es.chains = []
-    for r in rings:
-        pts = np.round(r * np.array([es.esx, es.esy], np.float32)).astype(np.int32)
-        es.chains.append({"pts": pts, "closed": True})
-
-    frac = float((mask > 0).sum()) / float(max(1, eh * ew))
+    frac  = float((mask > 0).sum()) / float(max(1, mask.shape[0] * mask.shape[1]))
     total = sum(len(c["pts"]) for c in es.chains)
     if frac > _EX_LEAK_FRAC:
         es.status     = (f"fill covers {frac * 100:.0f}% of the image - it leaked "
-                         f"through a gap or started outside; raise SEAL")
+                         f"or started outside the shape; {leak_hint}")
         es.status_col = (80, 140, 240)
     elif len(es.chains) > 1:
         es.status     = (f"{len(es.chains)} separate outlines, {total} vertices - "
@@ -3721,7 +3935,8 @@ def _ex_regen(es: _ExportState) -> None:
     """Rebuild chains from the current slider values.  Discards manual edits."""
     ink = points.ink_mask(es.flat, es.val(0), es.val(2))
     chains, _sk = points.extract_chains(ink, es.val(3), es.val(4), es.val(1))
-    es.chains      = [{"pts": c["pts"].astype(np.int32), "closed": False}
+    to_full = np.array([es.rx, es.ry], np.float32)
+    es.chains      = [{"pts": c["pts"].astype(np.float32) * to_full, "closed": False}
                       for c in chains]
     es.edited      = False
     es.pending_eps = None
@@ -3742,11 +3957,12 @@ def _ex_mark_edited(es: _ExportState) -> None:
 
 
 def _ex_hit_vertex(es: _ExportState, dx: int, dy: int) -> Optional[tuple]:
-    """Return (chain_idx, vertex_idx) of the nearest vertex within _EX_HIT_R."""
+    """Return (chain_idx, vertex_idx) of the nearest vertex within _EX_HIT_R
+    panel px of (dx, dy)."""
     best, bestd = None, _EX_HIT_R ** 2
     for ci, ch in enumerate(es.chains):
-        for vi, (x, y) in enumerate(ch["pts"]):
-            d = (int(x) - dx) ** 2 + (int(y) - dy) ** 2
+        for vi, (x, y) in enumerate(_ex_to_screen(es, ch["pts"])):
+            d = (float(x) - dx) ** 2 + (float(y) - dy) ** 2
             if d <= bestd:
                 best, bestd = (ci, vi), d
     return best
@@ -3758,10 +3974,10 @@ def _ex_hit_end(es: _ExportState, dx: int, dy: int) -> Optional[tuple]:
     for ci, ch in enumerate(es.chains):
         if ch["closed"]:
             continue
-        pts = ch["pts"]
+        pts = _ex_to_screen(es, ch["pts"])
         for end in (0, -1):
             x, y = pts[end]
-            d = (int(x) - dx) ** 2 + (int(y) - dy) ** 2
+            d = (float(x) - dx) ** 2 + (float(y) - dy) ** 2
             if d <= bestd:
                 best, bestd = (ci, end), d
     return best
@@ -3785,7 +4001,7 @@ def _ex_join(es: _ExportState, a: tuple, b: tuple) -> None:
         A = A[::-1]          # armed end must become A's tail
     if je == -1:
         B = B[::-1]          # partner end must become B's head
-    merged = np.vstack([A, B]).astype(np.int32)
+    merged = np.vstack([A, B]).astype(np.float32)
 
     for idx in sorted([ci, cj], reverse=True):
         del es.chains[idx]
@@ -3796,14 +4012,14 @@ def _ex_join(es: _ExportState, a: tuple, b: tuple) -> None:
 
 
 def _ex_hit_segment(es: _ExportState, dx: int, dy: int) -> Optional[tuple]:
-    """Nearest segment within _EX_SEG_HIT_R.
+    """Nearest segment within _EX_SEG_HIT_R panel px.
 
-    Returns (chain_idx, insert_index, (px, py)) where (px, py) is the
-    perpendicular projection of the click onto the segment.
+    Returns (chain_idx, insert_index, (fx, fy)) where (fx, fy) is the
+    perpendicular projection of the click onto the segment, in full-image px.
     """
     best, bestd = None, float(_EX_SEG_HIT_R ** 2)
     for ci, ch in enumerate(es.chains):
-        pts = ch["pts"]
+        pts = _ex_to_screen(es, ch["pts"])
         n   = len(pts)
         if n < 2:
             continue
@@ -3821,7 +4037,7 @@ def _ex_hit_segment(es: _ExportState, dx: int, dy: int) -> Optional[tuple]:
             d = (px - dx) ** 2 + (py - dy) ** 2
             if d <= bestd:
                 bestd = d
-                best  = (ci, i + 1, (int(round(px)), int(round(py))))
+                best  = (ci, i + 1, _ex_to_full(es, px, py))
     return best
 
 
@@ -3860,8 +4076,16 @@ def _ex_draw_ctrl(es: _ExportState) -> np.ndarray:
         _draw_button(P, m.upper(), _EX_TAB_CX[m], _EX_TAB_CY, col, _EX_TAB_W, _EX_TAB_H)
 
     sketch = es.mode == "sketch"
+    if not sketch:
+        cv2.putText(P, "FILL", (12, _EX_FILL_CY + 5),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (170, 170, 170), 1, cv2.LINE_AA)
+        for f in _EX_FILLS:
+            col = (0, 120, 200) if f == es.fill else (60, 60, 60)
+            _draw_button(P, _EX_FILL_LABEL[f], _EX_FILL_CX[f], _EX_FILL_CY, col,
+                         _EX_FILL_W, _EX_FILL_H)
+
     for i, sl in enumerate(_ex_sliders(es)):
-        ty = _EX_CTRL_TOP + i * _EX_BAND_H + 34
+        ty = _ex_slider_ty(es, i)
         locked = sketch and (i == 1 and es.edited)
         col    = (90, 90, 90) if locked else sl.color
         label  = sl.label + ("  [LOCKED]" if locked else "")
@@ -3880,14 +4104,13 @@ def _ex_draw_ctrl(es: _ExportState) -> np.ndarray:
                     cv2.FONT_HERSHEY_SIMPLEX, 0.46, (190, 190, 190), 1, cv2.LINE_AA)
 
     if not sketch:
-        # Explain the two sliders in the bands sketch mode uses for its other three.
-        y = _EX_CTRL_TOP + 2 * _EX_BAND_H + 20
-        for line in ["SEAL: " + _EX_REGION_HINTS[0], "      " + _EX_REGION_HINTS[1],
-                     "SIMPLIFY: " + _EX_REGION_HINTS[2]]:
+        # Explain the sliders in the bands below them.
+        y = _ex_slider_ty(es, len(_ex_sliders(es))) - 14
+        for line in _EX_FILL_HINTS[es.fill]:
             cv2.putText(P, line, (12, y), cv2.FONT_HERSHEY_SIMPLEX, 0.38,
                         (120, 120, 120), 1, cv2.LINE_AA)
             y += 17
-        if es.edited:
+        if es.edited and y + 8 < _EX_REGEN_CY - _EX_BTN_H // 2:
             cv2.putText(P, "edited - slider moves need REGEN", (12, y + 8),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.38, (80, 140, 240), 1, cv2.LINE_AA)
         _draw_button(P, "REGEN (discards edits)" if es.edited else "REGEN",
@@ -3927,6 +4150,7 @@ def _ex_draw_ctrl(es: _ExportState) -> np.ndarray:
                       "L-click outline   = insert vertex",
                       "R-click vertex    = delete vertex",
                       "Shift+R-click     = delete outline"]
+    help_lines.append("+ / - / F         = zoom in / out / fit")
     for line in help_lines:
         cv2.putText(P, line, (12, y), cv2.FONT_HERSHEY_SIMPLEX, 0.38,
                     (120, 120, 120), 1, cv2.LINE_AA)
@@ -3948,70 +4172,137 @@ def _ex_wrap(text: str, width: int) -> list:
 
 
 def _ex_draw_chains(es: _ExportState, img: np.ndarray) -> None:
-    """Draw every chain, its vertices and open ends onto *img* in place."""
+    """Draw every chain, its vertices and open ends onto the work panel *img*."""
+    screen = [np.round(_ex_to_screen(es, ch["pts"])).astype(np.int32) for ch in es.chains]
     for ci, ch in enumerate(es.chains):
         col = _EX_CLOSED_COL if ch["closed"] else _EX_CHAIN_COLS[ci % len(_EX_CHAIN_COLS)]
-        pts = ch["pts"].reshape(-1, 1, 2)
-        cv2.polylines(img, [pts], ch["closed"], col, 2, cv2.LINE_AA)
-        for (x, y) in ch["pts"]:
+        sp  = screen[ci]
+        cv2.polylines(img, [sp.reshape(-1, 1, 2)], ch["closed"], col, 2, cv2.LINE_AA)
+        for (x, y) in sp:
             cv2.circle(img, (int(x), int(y)), _EX_VERTEX_R, col, -1)
             cv2.circle(img, (int(x), int(y)), _EX_VERTEX_R, (255, 255, 255), 1)
         if not ch["closed"]:
             for end in (0, -1):
-                x, y = ch["pts"][end]
+                x, y = sp[end]
                 cv2.circle(img, (int(x), int(y)), 9, _EX_END_COL, 2)
 
     if es.armed_end is not None:
         ci, end = es.armed_end
         if 0 <= ci < len(es.chains):
-            x, y = es.chains[ci]["pts"][end]
+            x, y = screen[ci][end]
             cv2.circle(img, (int(x), int(y)), 13, _EX_ARM_COL, 2)
 
 
+def _ex_draw_pins(es: _ExportState, img: np.ndarray) -> None:
+    """Pin letters on the work panel *img*, in place."""
+    dw, dh = _ex_disp_size(es)
+    if es.zoom == 1:
+        img[:] = _draw_pin_overlay(img, es.pins, dw, dh, color_override="black")
+        return
+    for p in es.pins:
+        if p.get("retired"):
+            continue
+        sx = p["x_norm"] * dw * es.zoom - es.pan[0]
+        sy = p["y_norm"] * dh * es.zoom - es.pan[1]
+        fs = float(p["font_scale"])
+        (tw, th), _ = cv2.getTextSize(str(p["id"]), cv2.FONT_HERSHEY_SIMPLEX, fs, 1)
+        cv2.putText(img, str(p["id"]), (int(sx) - tw // 2, int(sy) + th // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 0, 0), 1, cv2.LINE_AA)
+
+
 def _ex_banner(img: np.ndarray, text: str, color: tuple) -> None:
-    cv2.rectangle(img, (0, 0), (img.shape[1], 24), color, -1)
+    cv2.rectangle(img, (0, 0), (img.shape[1], _EX_BANNER_H), color, -1)
     cv2.putText(img, text, (8, 17),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
 
 
+def _ex_zoom_ui(es: _ExportState, img: np.ndarray) -> np.ndarray:
+    """Scroll bars, zoom buttons and the border around the work panel *img*."""
+    dw, dh = _ex_disp_size(es)
+    if es.zoom > 1:
+        for axis in (0, 1):
+            start, length, t0, t1 = _ex_sbar_geom(es, axis)
+            if axis == 0:
+                cv2.rectangle(img, (start, dh - _EX_SBAR), (start + length, dh - 1), (50, 50, 50), -1)
+                cv2.rectangle(img, (start + int(t0), dh - _EX_SBAR + 2),
+                              (start + int(t1), dh - 3), (190, 190, 190), -1)
+            else:
+                cv2.rectangle(img, (dw - _EX_SBAR, start), (dw - 1, start + length), (50, 50, 50), -1)
+                cv2.rectangle(img, (dw - _EX_SBAR + 2, start + int(t0)),
+                              (dw - 3, start + int(t1)), (190, 190, 190), -1)
+        cv2.putText(img, f"x{es.zoom}", (dw - 160, 17),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, _EX_NAV_COL, 1, cv2.LINE_AA)
+    P = _add_border(img, _BORDER)
+    for lab, cx, w in _ex_zoom_buttons(dw):
+        on  = (lab == "FIT") == (es.zoom == 1)
+        col = (0, 120, 200) if (on and lab == "FIT") else (60, 60, 60)
+        _draw_button(P, lab, cx + _BORDER, _EX_BANNER_H // 2 + _BORDER, col, w, 18,
+                     help_key=_EX_ZOOM_HELP[lab])
+    return P
+
+
+def _ex_draw_nav(es: _ExportState, img: np.ndarray) -> None:
+    """Box on a fit-view panel showing what the zoomed work panel shows."""
+    if es.zoom == 1:
+        return
+    dw, dh = _ex_disp_size(es)
+    x0, y0 = es.pan[0] / es.zoom, es.pan[1] / es.zoom
+    cv2.rectangle(img, (int(x0), int(y0)),
+                  (int(x0 + dw / es.zoom), int(y0 + dh / es.zoom)), _EX_NAV_COL, 2)
+
+
 def _ex_draw_work(es: _ExportState) -> np.ndarray:
+    zoomed = es.zoom > 1
     if es.mode == "region":
-        img = es.edge_disp.copy()
+        if es.fill == "lines":
+            img = (_ex_view(es, es.edge_bgr, cv2.INTER_NEAREST, "edge") if zoomed
+                   else es.edge_disp.copy())
+            banner = "EDGE MAP  -  click inside a shape"
+        else:
+            img = (_ex_view(es, es.warped_full, cv2.INTER_LINEAR, "paint") if zoomed
+                   else es.warped_display.copy())
+            banner = "PAINTING  -  click inside a shape"
         if es.region_mask is not None:
-            dh, dw = img.shape[:2]
-            m = cv2.resize(es.region_mask, (dw, dh), interpolation=cv2.INTER_NEAREST) > 0
+            m = _ex_view(es, es.region_mask, cv2.INTER_NEAREST) > 127
             tint = np.array(_EX_FILL_COL, np.float32)
             img[m] = (img[m].astype(np.float32) * 0.45 + tint * 0.55).astype(np.uint8)
-        dh, dw = img.shape[:2]
-        img = _draw_pin_overlay(img, es.pins, dw, dh, color_override="black")
+        _ex_draw_pins(es, img)
         _ex_draw_chains(es, img)
-        _ex_banner(img, "EDGE MAP  -  click inside a shape", (60, 40, 15))
-        return _add_border(img, _BORDER)
+        _ex_banner(img, banner, (60, 40, 15))
+        return _ex_zoom_ui(es, img)
 
     base = np.clip(255.0 - (255.0 - es.flat.astype(np.float32)) * 2.4,
                    0, 255).astype(np.uint8)
     img  = cv2.cvtColor(base, cv2.COLOR_GRAY2BGR)
+    if zoomed:
+        img = _ex_view(es, img, cv2.INTER_LINEAR, "sketch")
     _ex_draw_chains(es, img)
     _ex_banner(img, "WORKING  -  chains are proposals", (60, 40, 15))
-    return _add_border(img, _BORDER)
+    return _ex_zoom_ui(es, img)
 
 
 def _ex_draw_right(es: _ExportState) -> np.ndarray:
-    """Right panel: the painting with the outline (region) or the ink mask (sketch)."""
+    """Right panel: the painting with the outline (region) or the ink mask
+    (sketch), always the fit view.  When zoomed it also shows, and moves,
+    the part the work panel shows."""
     if es.mode != "region":
         return _ex_draw_ink(es)
     img = es.warped_display.copy()
+    to_disp = np.array([es.rx, es.ry], np.float32)
     for ch in es.chains:
-        pts = ch["pts"].reshape(-1, 1, 2)
+        pts = np.round(ch["pts"] / to_disp).astype(np.int32).reshape(-1, 1, 2)
         cv2.polylines(img, [pts], True, (255, 255, 255), 4, cv2.LINE_AA)
         cv2.polylines(img, [pts], True, _EX_CLOSED_COL, 2, cv2.LINE_AA)
-    _ex_banner(img, "PAINTING  -  outline to export", (40, 40, 40))
+    _ex_draw_nav(es, img)
+    _ex_banner(img, "PAINTING  -  click to move the zoomed view" if es.zoom > 1
+               else "PAINTING  -  outline to export", (40, 40, 40))
     return _add_border(img, _BORDER)
 
 
 def _ex_draw_ink(es: _ExportState) -> np.ndarray:
     ink = _ex_ink(es)
     img = cv2.cvtColor(np.where(ink > 0, 0, 255).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+    _ex_draw_nav(es, img)
     cv2.rectangle(img, (0, 0), (img.shape[1], 24), (40, 40, 40), -1)
     cv2.putText(img, f"INK  T={es.val(0)}  MINPX={es.val(2)}", (8, 17),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.44, (255, 255, 255), 1, cv2.LINE_AA)
@@ -4019,10 +4310,12 @@ def _ex_draw_ink(es: _ExportState) -> np.ndarray:
 
 
 def _ex_ring_label(es: _ExportState, ring_pts: np.ndarray) -> Optional[str]:
-    """Letter of the pin that names this ring: the active pin deepest inside
-    it, else the nearest one within _EX_PIN_REACH display px outside it."""
+    """Letter of the pin that names this ring (full-image px): the active pin
+    deepest inside it, else the nearest one within _EX_PIN_REACH display px
+    outside it."""
     dh, dw = es.warped_display.shape[:2]
-    contour = ring_pts.reshape(-1, 1, 2).astype(np.float32)
+    contour = (np.asarray(ring_pts, np.float32)
+               / np.array([es.rx, es.ry], np.float32)).reshape(-1, 1, 2)
     best, best_d = None, -float(_EX_PIN_REACH)
     for p in es.pins:
         if p.get("retired"):
@@ -4048,7 +4341,7 @@ def _ex_do_export(es: _ExportState, out_dir: Path) -> None:
     written, refused, names = [], [], []
 
     for ring in rings:
-        full_pts = points.scale_to_full(ring["pts"], es.rx, es.ry)
+        full_pts = [(float(x), float(y)) for x, y in ring["pts"]]
         err = points.validate_ring(np.array(full_pts, dtype=np.float32),
                                    w_full, h_full)
         if err is not None:
@@ -4074,11 +4367,13 @@ def _ex_do_export(es: _ExportState, out_dir: Path) -> None:
 
 
 def _ex_mouse(event, x, y, flags, es: _ExportState) -> None:
-    dh, dw = es.warped_display.shape[:2]
+    dw, dh = _ex_disp_size(es)
     wx0 = _EX_CTRL_W + _BORDER
     dx  = x - wx0
     dy  = y - _BORDER
     on_work = (0 <= dx < dw) and (0 <= dy < dh)
+    nx  = x - (_EX_CTRL_W + dw + 3 * _BORDER)        # right panel, fit-view px
+    on_nav  = es.zoom > 1 and (0 <= nx < dw) and (0 <= dy < dh)
 
     region = es.mode == "region"
 
@@ -4088,8 +4383,14 @@ def _ex_mouse(event, x, y, flags, es: _ExportState) -> None:
                 if _hit_button(x, y, _EX_TAB_CX[m], _EX_TAB_CY, _EX_TAB_W, _EX_TAB_H):
                     _ex_set_mode(es, m)
                     return
+            if region:
+                for f in _EX_FILLS:
+                    if _hit_button(x, y, _EX_FILL_CX[f], _EX_FILL_CY, _EX_FILL_W, _EX_FILL_H):
+                        _ex_set_fill(es, f)
+                        es.dirty = True
+                        return
             for i, sl in enumerate(_ex_sliders(es)):
-                ty = _EX_CTRL_TOP + i * _EX_BAND_H + 34
+                ty = _ex_slider_ty(es, i)
                 if (x - sl.handle_x()) ** 2 + (y - ty) ** 2 <= (_EX_HANDLE_R + 6) ** 2:
                     es.drag_idx = i
                     return
@@ -4107,8 +4408,29 @@ def _ex_mouse(event, x, y, flags, es: _ExportState) -> None:
             es.dirty = True
             return
 
+        if on_nav:
+            es.nav_drag = True
+            _ex_nav_to(es, nx, dy)
+            return
+
         if not on_work:
             return
+
+        if dy < _EX_BANNER_H:
+            for lab, cx, w in _ex_zoom_buttons(dw):
+                if _hit_button(dx, dy, cx, _EX_BANNER_H // 2, w, 18):
+                    if lab == "FIT":
+                        _ex_set_zoom(es, 1)
+                    else:
+                        _ex_zoom_step(es, 1 if lab == "+" else -1)
+                    return
+
+        if es.zoom > 1:
+            hit = _ex_sbar_hit(es, dx, dy)
+            if hit is not None:
+                es.sbar_drag = hit
+                _ex_sbar_drag(es, dx, dy)
+                return
 
         if region:
             # Shift+click always adds an area.  A plain click edits the outline
@@ -4116,9 +4438,7 @@ def _ex_mouse(event, x, y, flags, es: _ExportState) -> None:
             shift = bool(flags & cv2.EVENT_FLAG_SHIFTKEY)
             if shift or (_ex_hit_vertex(es, dx, dy) is None
                          and _ex_hit_segment(es, dx, dy) is None):
-                eh, ew = es.edge_inv.shape[:2]
-                seed = (max(0, min(int(dx / es.esx), ew - 1)),
-                        max(0, min(int(dy / es.esy), eh - 1)))
+                seed = _ex_to_full(es, dx, dy)
                 es.seeds = (es.seeds + [seed]) if shift else [seed]
                 _ex_region_regen(es)
                 return
@@ -4140,7 +4460,7 @@ def _ex_mouse(event, x, y, flags, es: _ExportState) -> None:
             if seg is not None:
                 ci, idx, pt = seg
                 es.chains[ci]["pts"] = np.insert(
-                    es.chains[ci]["pts"], idx, np.array(pt, dtype=np.int32), axis=0)
+                    es.chains[ci]["pts"], idx, np.array(pt, dtype=np.float32), axis=0)
                 es.vdrag      = (ci, idx)
                 es.moved      = True        # insertion is an edit; drag immediately
                 es.status     = "vertex inserted - drag to place"
@@ -4164,7 +4484,12 @@ def _ex_mouse(event, x, y, flags, es: _ExportState) -> None:
         es.dirty = True
 
     elif event == cv2.EVENT_MOUSEMOVE:
-        if es.drag_idx is not None:
+        if es.sbar_drag is not None:
+            _ex_sbar_drag(es, dx, dy)
+        elif es.nav_drag:
+            if es.zoom > 1:
+                _ex_nav_to(es, max(0, min(nx, dw - 1)), max(0, min(dy, dh - 1)))
+        elif es.drag_idx is not None:
             sl = _ex_sliders(es)[es.drag_idx]
             nv = sl.value_from_x(x)
             if nv != sl.value:
@@ -4181,12 +4506,16 @@ def _ex_mouse(event, x, y, flags, es: _ExportState) -> None:
             if es.moved:
                 ci, vi = es.vdrag
                 if 0 <= ci < len(es.chains) and vi < len(es.chains[ci]["pts"]):
-                    es.chains[ci]["pts"][vi] = (max(0, min(dx, dw - 1)),
-                                                max(0, min(dy, dh - 1)))
+                    es.chains[ci]["pts"][vi] = _ex_to_full(es, dx, dy)
                     _ex_mark_edited(es)
                     es.dirty = True
 
     elif event == cv2.EVENT_LBUTTONUP:
+        if es.sbar_drag is not None or es.nav_drag:
+            es.sbar_drag = None
+            es.nav_drag  = False
+            es.dirty     = True
+            return
         if es.drag_idx is not None:
             if es.edited:
                 es.status     = "sliders changed - REGEN to apply (discards edits)"
@@ -4232,15 +4561,23 @@ def _run_export(state: "_EdgemapState", out_dir: Path) -> None:
         _Slider(label=d[0], min_val=d[1], max_val=d[2], value=d[3], color=d[4])
         for d in _EX_REGION_SLIDER_DEFS
     ]
+    es.csliders = [
+        _Slider(label=d[0], min_val=d[1], max_val=d[2], value=d[3], color=d[4])
+        for d in _EX_COLOUR_SLIDER_DEFS
+    ]
 
-    # Region mode works on the edge map the pin window shows, at its own size.
+    # The LINES fill works on the edge map the pin window shows, at its own
+    # size; the COLOUR fill on the full-size painting.
     es.edge_inv = _current_edge_inv(state)
     eh, ew = es.edge_inv.shape[:2]
-    es.esx, es.esy = dw / max(1, ew), dh / max(1, eh)
     interp = cv2.INTER_AREA if dw < ew else cv2.INTER_NEAREST
     small  = cv2.resize(es.edge_inv, (dw, dh), interpolation=interp)
     es.edge_disp = cv2.cvtColor(np.where(small < 230, 0, 255).astype(np.uint8),
                                 cv2.COLOR_GRAY2BGR)
+    es.edge_bgr  = cv2.cvtColor(np.where(es.edge_inv < 230, 0, 255).astype(np.uint8),
+                                cv2.COLOR_GRAY2BGR)
+    es.lab_full  = points.colour_lab(state.warped_full)
+    es.fill      = _ex_last_fill
     es.pins = list(state.pins)
 
     es.mode = _ex_last_mode
@@ -4290,6 +4627,12 @@ def _run_export(state: "_EdgemapState", out_dir: Path) -> None:
                     _ex_regen(es)
             elif key in (ord("m"), ord("M")):
                 _ex_set_mode(es, "sketch" if es.mode == "region" else "region")
+            elif key in (ord("+"), ord("=")):
+                _ex_zoom_step(es, 1)
+            elif key in (ord("-"), ord("_")):
+                _ex_zoom_step(es, -1)
+            elif key in (ord("f"), ord("F")):
+                _ex_set_zoom(es, 1)
     finally:
         try:
             cv2.destroyWindow(_EX_WINDOW)

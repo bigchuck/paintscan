@@ -65,6 +65,16 @@ PRUNE_MIN,     PRUNE_MAX     =   0,  30
 # Region mode
 SIMPLIFY_MIN, SIMPLIFY_MAX = 1, 20        # half-pixels of display -> 0.5 .. 10 px
 SIMPLIFY_DEFAULT  = 3
+SMOOTH_MIN, SMOOTH_MAX = 0, 10            # edge-map px: blur radius of the fill before tracing
+SMOOTH_DEFAULT    = 1
+_SMOOTH_UPSAMPLE  = 4                     # trace the smoothed fill at this many times finer
+
+# Region mode, colour fill (works on the full-size painting)
+COLOUR_TOL_MIN, COLOUR_TOL_MAX = 4, 80    # 8-bit Lab distance from the clicked colour
+COLOUR_TOL_DEFAULT = 30
+SIMPLIFY_PX_MIN, SIMPLIFY_PX_MAX = 1, 30  # outline tolerance in full-image px
+SIMPLIFY_PX_DEFAULT = 4
+_COLOUR_SEED_REACH  = 8                   # px: a click on an edge looks this far for the colour
 MIN_REGION_AREA_FRAC = 0.0005             # outlines smaller than this are dropped
 
 # Guards
@@ -391,16 +401,34 @@ def extract_chains(
 # Ring validation and output
 # ---------------------------------------------------------------------------
 
-def rings_from_mask(mask: np.ndarray, eps_px: float) -> list:
+def rings_from_mask(mask: np.ndarray, eps_px: float, smooth_px: float = 0) -> list:
     """Trace the outer outline of every piece of *mask* (non-zero = inside).
 
     Returns a list of (N,2) float32 arrays in mask pixels, largest area first.
     Holes are not traced: the outline encloses everything inside it.
     Pieces smaller than MIN_REGION_AREA_FRAC of the mask are dropped.
+
+    *smooth_px* > 0 blurs the mask by that radius before tracing.  This removes
+    the pixel staircase and the small nicks and slivers that the edge map
+    leaves along a boundary; simplification alone keeps those, because each one
+    is deeper than the tolerance.  Smoothing is done on a finer grid, so the
+    outline is not held to whole mask pixels.
     """
-    m = (mask > 0).astype(np.uint8)
+    if smooth_px > 0:
+        up = _SMOOTH_UPSAMPLE
+        f  = cv2.resize((mask > 0).astype(np.float32), None, fx=up, fy=up,
+                        interpolation=cv2.INTER_LINEAR)
+        f  = cv2.GaussianBlur(f, (0, 0), float(smooth_px) * up)
+        return [r / up for r in _trace_rings((f >= 0.5).astype(np.uint8),
+                                             float(eps_px) * up, up * up)]
+    return _trace_rings((mask > 0).astype(np.uint8), eps_px, 1)
+
+
+def _trace_rings(m: np.ndarray, eps_px: float, area_scale: float) -> list:
+    """rings_from_mask's tracing on a 0/1 mask; *area_scale* is mask px per
+    original px squared, so the minimum area stays the same."""
     contours, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-    min_area = max(20.0, MIN_REGION_AREA_FRAC * m.shape[0] * m.shape[1])
+    min_area = max(20.0 * area_scale, MIN_REGION_AREA_FRAC * m.shape[0] * m.shape[1])
     out = []
     for c in contours:
         area = abs(cv2.contourArea(c))
@@ -411,6 +439,53 @@ def rings_from_mask(mask: np.ndarray, eps_px: float) -> list:
             out.append((area, ring.astype(np.float32)))
     out.sort(key=lambda t: -t[0])
     return [r for _a, r in out]
+
+
+def colour_lab(image_bgr: np.ndarray) -> np.ndarray:
+    """The image colour_mask works on: lightly blurred (so canvas grain and
+    JPEG noise do not break up a flat area) and in 8-bit Lab."""
+    return cv2.cvtColor(cv2.GaussianBlur(image_bgr, (0, 0), 1.0), cv2.COLOR_BGR2LAB)
+
+
+def colour_mask(lab: np.ndarray, x: float, y: float, tol: int) -> Optional[np.ndarray]:
+    """Fill by colour, like a magic wand.
+
+    The colour at (x, y) is the median of a 5x5 patch of *lab* (from
+    colour_lab).  Every pixel connected to the click whose Lab colour lies
+    within *tol* of it is inside.  Returns a uint8 mask (255 = inside) the
+    size of *lab*, or None if no pixel near the click is close enough.
+    """
+    h, w = lab.shape[:2]
+    sx = max(0, min(int(round(x)), w - 1))
+    sy = max(0, min(int(round(y)), h - 1))
+    patch = lab[max(0, sy - 2):sy + 3, max(0, sx - 2):sx + 3].reshape(-1, 3)
+    ref   = np.median(patch.astype(np.float32), axis=0)
+
+    d2 = np.zeros((h, w), np.float32)
+    for c in range(3):
+        d2 += (lab[..., c].astype(np.float32) - ref[c]) ** 2
+    cand = (d2 <= float(tol) ** 2).astype(np.uint8)
+    del d2
+
+    if not cand[sy, sx]:
+        # Clicked on an edge or a speck: use the nearest close-enough pixel.
+        r  = _COLOUR_SEED_REACH
+        x0, y0 = max(0, sx - r), max(0, sy - r)
+        ys, xs = np.nonzero(cand[y0:sy + r + 1, x0:sx + r + 1])
+        if len(ys) == 0:
+            return None
+        k = int(np.argmin((xs + x0 - sx) ** 2 + (ys + y0 - sy) ** 2))
+        sx, sy = int(xs[k] + x0), int(ys[k] + y0)
+
+    ff = np.zeros((h + 2, w + 2), np.uint8)
+    cv2.floodFill(cand, ff, (sx, sy), 2, 0, 0,
+                  4 | cv2.FLOODFILL_MASK_ONLY | (255 << 8))
+    m = ff[1:-1, 1:-1]
+    # Cut one-pixel bridges into neighbouring areas and drop specks, then
+    # close pinholes left by noise.
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN,  np.ones((3, 3), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    return m
 
 
 def _segments_cross(p1, p2, p3, p4) -> bool:
